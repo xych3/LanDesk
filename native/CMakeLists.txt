@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.22)
+project(LanDeskNative LANGUAGES C CXX)
+
+add_library(LanDeskInput SHARED input.cpp)
+target_compile_features(LanDeskInput PRIVATE cxx_std_20)
+target_compile_definitions(LanDeskInput PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(LanDeskInput PRIVATE user32 wtsapi32 advapi32)
+
+add_executable(LanDeskInputBroker WIN32 input_broker.cpp)
+target_compile_features(LanDeskInputBroker PRIVATE cxx_std_20)
+target_compile_definitions(LanDeskInputBroker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(LanDeskInputBroker PRIVATE LanDeskInput advapi32 shell32 ole32)
+
+if(DEFINED BORINGSSL_SOURCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(OPENSSL_NO_ASM ON CACHE BOOL "" FORCE)
+    add_subdirectory("${BORINGSSL_SOURCE}" boringssl EXCLUDE_FROM_ALL)
+    add_library(LanDeskPairing SHARED pairing.cpp)
+    target_compile_features(LanDeskPairing PRIVATE cxx_std_20)
+    target_compile_options(LanDeskPairing PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_include_directories(LanDeskPairing PRIVATE "${BORINGSSL_SOURCE}")
+    target_link_libraries(LanDeskPairing PRIVATE crypto)
+endif()

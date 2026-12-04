@@ -1,0 +1,3 @@
+#!/bin/sh
+# Inspect the index, including files staged with git add -f.
+exec powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/Check-Staged.ps1
