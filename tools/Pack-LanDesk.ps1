@@ -5,6 +5,48 @@ param(
     [Parameter(Mandatory)][string]$Destination
 )
 $ErrorActionPreference = 'Stop'
+
+# Run the archived executable with no shared runtime available. A nonexistent
+# owner makes the managed core exit before it can open a connection or write data.
+function Test-PortableStartup([string]$ZipPath) {
+    $probe = Join-Path (Split-Path -Parent $ZipPath) ('startup-' + [guid]::NewGuid().ToString('N'))
+    $process = $null
+    try {
+        [IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $probe)
+        $empty = [IO.Directory]::CreateDirectory((Join-Path $probe 'empty-runtime')).FullName
+        $trace = Join-Path $probe 'host.log'
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = Join-Path $probe 'LanDesk.exe'
+        $info.WorkingDirectory = $probe
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.Arguments = '--core ' + [guid]::NewGuid().ToString('N') + ' 2147483647'
+        $info.EnvironmentVariables['DOTNET_ROOT_X64'] = $empty
+        $info.EnvironmentVariables['DOTNET_ROOT'] = $empty
+        $info.EnvironmentVariables['DOTNET_MULTILEVEL_LOOKUP'] = '0'
+        $info.EnvironmentVariables['DOTNET_DISABLE_GUI_ERRORS'] = '1'
+        $info.EnvironmentVariables['DOTNET_HOST_TRACE'] = '1'
+        $info.EnvironmentVariables['DOTNET_HOST_TRACE_VERBOSITY'] = '4'
+        $info.EnvironmentVariables['DOTNET_HOST_TRACEFILE'] = $trace
+        $process = [Diagnostics.Process]::Start($info)
+        if (!$process.WaitForExit(20000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Portable startup timed out.'
+        }
+        # The core rejects an invalid owner (2) or an elevated launch (0).
+        $log = [IO.File]::ReadAllText($trace)
+        if ($process.ExitCode -notin @(0, 2) -or !$log.Contains('Using internal hostpolicy') -or
+            !$log.Contains('Execute managed assembly exit code')) {
+            throw "Portable startup failed ($($process.ExitCode)). Check the SDK singlefilehost and runtime packs."
+        }
+        Write-Output 'Portable ZIP startup passed with internal hostpolicy.'
+    } finally {
+        if ($process) { $process.Dispose() }
+        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Recurse -Force }
+    }
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $publish = (Resolve-Path -LiteralPath $Published).Path
 $target = [IO.Path]::GetFullPath($Destination)
@@ -33,6 +75,7 @@ try {
             if ($digest -ne (Get-FileHash -LiteralPath (Join-Path $publish $name)).Hash) { throw "ZIP mismatch: $name" }
         }
     } finally { $zip.Dispose() }
+    Test-PortableStartup $archive
     if ([IO.File]::Exists($target)) { [IO.File]::Replace($archive, $target, [NullString]::Value) }
     else { [IO.File]::Move($archive, $target) }
     $hash = (Get-FileHash -LiteralPath $target).Hash
