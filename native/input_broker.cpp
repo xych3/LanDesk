@@ -12,7 +12,7 @@
 #include <thread>
 
 namespace {
-enum class Operation : int { Started = 1, Result, Event, Fault, Activate, Renew, Release, Inject, Prepare };
+enum class Operation : int { Started = 1, Result, Event, Fault, Activate, Renew, Release, Inject, Prepare, Configure };
 enum class Kind : int { Edge = 1, Motion, Button, Wheel, Key, Returned, Applied };
 struct Event {
     Kind kind;
@@ -31,7 +31,9 @@ struct Packet {
 static_assert(sizeof(Packet) == 40);
 static_assert(sizeof(Event) == 32);
 
-extern "C" __declspec(dllimport) int ld_start_mode(int, int, int);
+extern "C" __declspec(dllimport) int ld_start_granted(int, int);
+extern "C" __declspec(dllimport) int ld_start_standard(int, int);
+extern "C" __declspec(dllimport) int ld_configure(int, int, int, int, int, int);
 extern "C" __declspec(dllimport) void ld_stop();
 extern "C" __declspec(dllimport) int ld_wait(unsigned);
 extern "C" __declspec(dllimport) int ld_next(Event*);
@@ -52,12 +54,13 @@ struct Handle {
     bool valid() const { return value && value != INVALID_HANDLE_VALUE; }
 };
 
-std::wstring protected_location() {
-    PWSTR location = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &location))) return {};
-    std::wstring result(location);
-    CoTaskMemFree(location);
-    return result + L"\\LanDesk\\";
+std::wstring own_directory() {
+    std::array<wchar_t, 2048> own{};
+    auto len = GetModuleFileNameW(nullptr, own.data(), static_cast<DWORD>(own.size()));
+    if (!len || len >= own.size()) return {};
+    std::wstring path(own.data(), len);
+    auto slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash + 1);
 }
 bool same_path(std::wstring const& expected, wchar_t const* actual) {
     return CompareStringOrdinal(expected.c_str(), -1, actual, -1, TRUE) == CSTR_EQUAL;
@@ -67,7 +70,7 @@ bool valid_pipe(std::wstring const& name) {
     return name.starts_with(prefix) && name.size() == prefix.size() + 32 &&
         name.find_first_not_of(L"0123456789abcdef", prefix.size()) == std::wstring::npos;
 }
-bool same_user(HANDLE other_process) {
+bool same_user(HANDLE other_process, bool require_unprivileged_parent) {
     Handle own, other;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own.value) ||
         !OpenProcessToken(other_process, TOKEN_QUERY, &other.value)) return false;
@@ -75,11 +78,13 @@ bool same_user(HANDLE other_process) {
     DWORD used = 0, elevated = 0;
     if (!GetTokenInformation(own.value, TokenUser, local_sid.data(), static_cast<DWORD>(local_sid.size()), &used) ||
         !GetTokenInformation(other.value, TokenUser, other_sid.data(), static_cast<DWORD>(other_sid.size()), &used) ||
-        !GetTokenInformation(other.value, TokenElevation, &elevated, sizeof(elevated), &used) || elevated) return false;
+        !GetTokenInformation(other.value, TokenElevation, &elevated, sizeof(elevated), &used)) return false;
+    if (require_unprivileged_parent && elevated) return false;
     return EqualSid(reinterpret_cast<TOKEN_USER*>(local_sid.data())->User.Sid,
         reinterpret_cast<TOKEN_USER*>(other_sid.data())->User.Sid);
 }
-bool authorized_parent(DWORD id, HANDLE process, std::wstring const& root) {
+bool authorized_parent(DWORD id, HANDLE process, bool standard_mode) {
+    auto root = own_directory();
     if (root.empty()) return false;
     std::array<wchar_t, 2048> actual{}, own{};
     DWORD length = static_cast<DWORD>(actual.size());
@@ -90,7 +95,7 @@ bool authorized_parent(DWORD id, HANDLE process, std::wstring const& root) {
     DWORD self_session = 0, parent_session = 0;
     return ProcessIdToSessionId(GetCurrentProcessId(), &self_session) &&
         ProcessIdToSessionId(id, &parent_session) && self_session != 0 && self_session == parent_session &&
-        WaitForSingleObject(process, 0) == WAIT_TIMEOUT && same_user(process);
+        WaitForSingleObject(process, 0) == WAIT_TIMEOUT && same_user(process, !standard_mode);
 }
 bool complete_io(BOOL completed, HANDLE pipe, OVERLAPPED& io, HANDLE stop, DWORD& count) {
     if (completed) return GetOverlappedResult(pipe, &io, &count, FALSE);
@@ -127,12 +132,13 @@ bool valid_injection(Packet const& p) {
     default: return false;
     }
 }
-int run_session(HANDLE pipe, bool controller, bool right) {
+int run_session(HANDLE pipe, int initial_mask, bool standard_mode) {
     Handle stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     Handle read_ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     Handle write_ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!stop.valid() || !read_ready.valid() || !write_ready.valid()) return 8;
-    if (!ld_start_mode(controller, right, 1)) { ld_stop(); return 9; }
+    int started = standard_mode ? ld_start_standard(1, initial_mask) : ld_start_granted(1, initial_mask);
+    if (!started) { ld_stop(); return 9; }
     std::mutex gate;
     auto send = [&](Packet const& packet) {
         std::scoped_lock lock(gate);
@@ -185,20 +191,32 @@ int run_session(HANDLE pipe, bool controller, bool right) {
     Packet p{};
     while (WaitForSingleObject(stop.value, 0) == WAIT_TIMEOUT && read_frame(pipe, read_ready.value, stop.value, p)) {
         if (p.operation == Operation::Inject) {
-            if (controller || !valid_injection(p)) break;
+            if (!valid_injection(p)) break;
             Event event{p.kind, p.a, p.b, p.c, p.sequence, p.captured};
             if (ld_inject(&event) >= 0) continue;
             ld_release(-1);
             if (!send({Operation::Fault, {}, 7})) break;
             continue;
         }
+        if (p.operation == Operation::Configure) {
+            if (static_cast<int>(p.kind) || p.captured || !p.sequence) break;
+            int mask = p.a & 15;
+            int lock_local = (p.a >> 4) & 1;
+            int hotkey = (p.a >> 5) & 7;
+            int delay = p.b & 0xFFFF;
+            int deadzone = (p.b >> 16) & 0xFFFF;
+            int sensitivity = p.c;
+            int status = ld_configure(mask, lock_local, delay, deadzone, sensitivity, hotkey);
+            if (!send({Operation::Result, {}, status, ld_hotkey_available(), 0, 0, p.sequence, 0})) break;
+            continue;
+        }
         if (static_cast<int>(p.kind) || p.b || p.c || p.captured || !p.sequence) break;
         int status = 0;
         switch (p.operation) {
         case Operation::Prepare: if (p.a != 0) goto done; status = ld_prepare(); break;
-        case Operation::Activate: if (p.a < 0 || p.a > 65535) goto done; status = ld_activate(p.a); break;
+        case Operation::Activate: status = ld_activate(p.a); break;
         case Operation::Renew: if (p.a != 0) goto done; status = ld_renew(); break;
-        case Operation::Release: if (p.a < -1 || p.a > 65535) goto done; status = ld_release(p.a); break;
+        case Operation::Release: status = ld_release(p.a); break;
         default: goto done;
         }
         if (!send({Operation::Result, {}, status, 0, 0, 0, p.sequence, 0})) break;
@@ -216,23 +234,31 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int count = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!argv) return 2;
-    if (count != 5) { LocalFree(argv); return 2; }
+    if (count != 5 && count != 6) { LocalFree(argv); return 2; }
     std::wstring name(argv[1]), pid(argv[2]), role(argv[3]), side(argv[4]);
+    bool standard_mode = count == 6 && std::wstring(argv[5]) == L"--standard";
+    bool bad_extra = count == 6 && !standard_mode;
     LocalFree(argv);
-    if (!valid_pipe(name) || pid.empty() || pid.size() > 10 ||
+    if (bad_extra || !valid_pipe(name) || pid.empty() || pid.size() > 10 ||
         pid.find_first_not_of(L"0123456789") != std::wstring::npos ||
-        (role != L"host" && role != L"guest") || (side != L"left" && side != L"right")) return 2;
+        (role != L"peer" && role != L"host" && role != L"guest")) return 2;
+    int initial_mask = 0;
+    if (side == L"right") initial_mask = 2;
+    else if (side == L"left") initial_mask = 1;
+    else if (!side.empty() && side.size() <= 2 && side.find_first_not_of(L"0123456789") == std::wstring::npos) {
+        initial_mask = static_cast<int>(wcstoul(side.c_str(), nullptr, 10)) & 15;
+    } else return 2;
     auto parent_id = wcstoul(pid.c_str(), nullptr, 10);
     Handle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parent_id));
-    if (!parent.valid() || !authorized_parent(parent_id, parent.value, protected_location())) return 3;
+    if (!parent.valid() || !authorized_parent(parent_id, parent.value, standard_mode)) return 3;
 
     auto pipe_path = L"\\\\.\\pipe\\" + name;
     if (!WaitNamedPipeW(pipe_path.c_str(), 5000)) return 4;
-    // Identification prevents the medium-integrity server from impersonating this elevated process.
+    // Identification prevents the medium-integrity server from impersonating this broker process.
     Handle pipe(CreateFileW(pipe_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
     ULONG actual_pid = 0;
     if (!pipe.valid() || !GetNamedPipeServerProcessId(pipe.value, &actual_pid) ||
         actual_pid != parent_id || WaitForSingleObject(parent.value, 0) != WAIT_TIMEOUT) return 5;
-    return run_session(pipe.value, role == L"host", side == L"right");
+    return run_session(pipe.value, initial_mask, standard_mode);
 }

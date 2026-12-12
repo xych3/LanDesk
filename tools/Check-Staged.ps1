@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 $names = @(git -c core.quotepath=false diff --cached --diff-filter=ACMR --name-only)
 if ($LASTEXITCODE) { exit 1 }
 foreach ($name in $names) {
-    if ($name -match '(?i)(^|/)(\.private|private|results|captures|artifacts)/|\.(pcap\w*|etl|dmp|pfx|p12|pem|key|cer|bin|pptx|docx|pdf|part|wal|log|zip)$|\.local\.|(^|/)\.env$') {
+    if ($name -match '(?i)(^|/)(\.private|private|results|captures|artifacts|data|clipcache|bin|obj)/|(^|/)(settings[.]json|history[.]json|clipboard-history[.]json|peers[.]pins|key[.]name|instance[.]lock|DESIGN[.]md|PRODUCT_UX_SPEC[.]md|REVIEW[.]md)$|\.(pcap\w*|etl|dmp|pfx|p12|pem|key|cer|bin|pptx|docx|pdf|part|wal|log|zip)$|\.local\.|(^|/)\.env$') {
         Write-Error "Private or generated file staged: $name"
     }
 }
