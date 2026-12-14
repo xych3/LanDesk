@@ -18,7 +18,7 @@ internal enum CoreOp
 
 internal sealed record CoreCommand(CoreOp Op, DesktopPreferences? Prefs = null, bool? Flag = null,
     string? Peer = null, Guid Id = default, string[]? Paths = null, string? Address = null,
-    int Port = 0, string? Code = null, bool Strict = false, bool Elevated = false, bool LockLocal = false, uint Stamp = 0);
+    int Port = 0, string? Code = null, bool Strict = false, bool Elevated = false, bool LockLocal = false, uint Stamp = 0, bool UserProfile = false, bool AlternateInbox = false);
 
 internal sealed record CoreProgress(Guid Batch, string Name, int Index, int Count, bool Manual,
     TransferStage Stage, long Completed, long Total, double Speed)

@@ -17,7 +17,7 @@ internal sealed class TransferHistory
 {
     private const int MaxEntries = 50;
     private static readonly TimeSpan Retention = TimeSpan.FromDays(7);
-    private static readonly string DefaultPath = Path.Combine(PortableData.Root, "history.json");
+    private static string DefaultPath => Path.Combine(PortableData.Root, "history.json");
 
     private readonly object gate = new();
     private readonly string filePath;
@@ -86,8 +86,8 @@ internal sealed class TransferHistory
                 foreach (var item in loaded)
                 {
                     if (item.SavedPath is not { } path || Path.IsPathFullyQualified(path)) items.Add(item);
-                    else if (PortableData.Within(Path.GetFullPath(path, PortableData.Inbox), PortableData.Inbox))
-                        items.Add(item with { SavedPath = Path.GetFullPath(path, PortableData.Inbox) });
+                    else if (PortableData.Within(Path.GetFullPath(path, PortableData.ProfileInbox), PortableData.ProfileInbox))
+                        items.Add(item with { SavedPath = Path.GetFullPath(path, PortableData.ProfileInbox) });
                 }
                 PruneLocked();
                 if (items.Count > MaxEntries) items.RemoveRange(MaxEntries, items.Count - MaxEntries);
@@ -108,8 +108,8 @@ internal sealed class TransferHistory
                 using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     JsonSerializer.Serialize(stream, items.Select(item =>
-                        item.SavedPath is { } path && PortableData.Within(path, PortableData.Inbox)
-                            ? item with { SavedPath = Path.GetRelativePath(PortableData.Inbox, path) } : item));
+                        item.SavedPath is { } path && PortableData.Within(path, PortableData.ProfileInbox)
+                            ? item with { SavedPath = Path.GetRelativePath(PortableData.ProfileInbox, path) } : item));
                     stream.Flush(flushToDisk: true);
                 }
                 File.Move(temp, filePath, overwrite: true);

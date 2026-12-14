@@ -65,15 +65,32 @@ internal static class Program
             activate.Set();
             return;
         }
-        try { PortableData.Prepare(); }
+        string? notice;
+        try { notice = PortableData.Prepare(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception)
         {
-            MessageBox.Show("无法使用程序目录下的 Data 文件夹。请先完整解压到可写的本地 NTFS 目录，避免使用受保护目录或目录链接。\n\n" + error.Message,
+            MessageBox.Show($"无法使用数据目录：{PortableData.Root}\n{PortableData.StartupError(error)}",
                 "LanDesk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        var settings = DesktopPreferences.Load();
+        if (settings.Inbox is { } custom)
+        {
+            try
+            {
+                PortableData.CheckInbox(custom);
+                PortableData.VerifyWritable(custom);
+            }
+            catch (Exception error) when (PortableData.StorageError(error))
+            {
+                if (MessageBox.Show($"收件目录不可用：{custom}\n{error.Message}\n\n是否改用默认位置？\n{PortableData.Inbox}\n取消将退出并保留原设置。",
+                    "LanDesk", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                settings = settings with { Inbox = null };
+            }
+        }
+        if (notice != null) MessageBox.Show(notice, "LanDesk", MessageBoxButtons.OK, MessageBoxIcon.Information);
         var autoStart = args.Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase));
-        using var window = new DesktopShell(DesktopPreferences.Load(), autoStart, restartInput);
+        using var window = new DesktopShell(settings, autoStart, restartInput);
         var registration = ThreadPool.RegisterWaitForSingleObject(activate, (_, _) =>
         {
             try

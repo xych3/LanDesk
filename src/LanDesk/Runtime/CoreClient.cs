@@ -73,7 +73,8 @@ internal sealed class CoreClient
             await pipe.WaitForConnectionAsync(startup.Token).ConfigureAwait(false);
             CoreProtocol.Verify(pipe, child);
             var start = new CoreCommand(CoreOp.Start, desktop, Paused, Strict: request.RequireElevated,
-                Elevated: request.PermissionMode != "standard", LockLocal: request.InitialInputConfig.LockLocal);
+                Elevated: request.PermissionMode != "standard", LockLocal: request.InitialInputConfig.LockLocal,
+                UserProfile: PortableData.InUserProfile, AlternateInbox: PortableData.AlternateInbox);
             Request? pending = new(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
             while (true)
             {

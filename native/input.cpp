@@ -35,7 +35,7 @@ static_assert(sizeof(Event) == 32);
 struct LiveConfig {
     int neighbor_mask = 0; // Bitmask: LD_MASK_LEFT | LD_MASK_RIGHT | LD_MASK_TOP | LD_MASK_BOTTOM
     bool lock_local = false;
-    int edge_delay_ms = 60;
+    int edge_delay_ms = 0;
     int corner_deadzone_dip = 48;
     int sensitivity_percent = 100;
     int hotkey_preset = 1; // 0: Ctrl+Alt+F12, 1: Ctrl+Alt+Home, 2: Ctrl+Alt+End, 3: Ctrl+Alt+Pause
@@ -73,7 +73,7 @@ HANDLE ready{}, output{}, thread{};
 HHOOK keyboard{}, mouse{};
 int neighbor_mask = 0;
 bool lock_local = false;
-int edge_delay_ms = 60, corner_deadzone_dip = 48, sensitivity_percent = 100, hotkey_preset = 1;
+int edge_delay_ms = 0, corner_deadzone_dip = 48, sensitivity_percent = 100, hotkey_preset = 1;
 double move_rem_x = 0.0, move_rem_y = 0.0;
 RECT screen{}, primary{};
 std::vector<RECT> monitors;
@@ -942,7 +942,7 @@ int start_internal(int /*unused_role*/, int initial_mask, bool require_elevated)
     active_mode.store(ModeIdle);
     neighbor_mask = initial_mask & 15;
     lock_local = false;
-    edge_delay_ms = 60;
+    edge_delay_ms = 0;
     corner_deadzone_dip = 48;
     sensitivity_percent = 100;
     hotkey_preset = 1;

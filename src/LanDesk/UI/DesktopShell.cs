@@ -444,7 +444,19 @@ internal sealed partial class DesktopShell : Form
         if (Directory.Exists(current)) dlg.SelectedPath = current;
         if (dlg.ShowDialog(this) == DialogResult.OK)
         {
-            SaveSettingsImmediate(preferences with { Inbox = dlg.SelectedPath }, validateInbox: true);
+            var selected = dlg.SelectedPath;
+            try
+            {
+                PortableData.CheckInbox(selected);
+                PortableData.VerifyWritable(selected);
+            }
+            catch (Exception error) when (PortableData.StorageError(error))
+            {
+                if (MessageBox.Show(this, $"所选目录不可用：{error.Message}\n\n是否改用默认收件目录？\n{PortableData.Inbox}\n取消将保留当前设置。",
+                    "LanDesk", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                selected = PortableData.Inbox;
+            }
+            SaveSettingsImmediate(preferences with { Inbox = selected }, validateInbox: true);
             ReloadSettingControls();
         }
     }

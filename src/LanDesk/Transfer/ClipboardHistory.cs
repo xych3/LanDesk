@@ -31,7 +31,7 @@ internal sealed class ClipboardHistory
     private const int MaxPinned = 20;
     private const int MaxInlineTextChars = 256 * 1024;
     private const int MaxCachedImages = 24;
-    private static readonly string DefaultRoot = PortableData.Root;
+    private static string DefaultRoot => PortableData.Root;
 
     private readonly object gate = new();
     private readonly string filePath;

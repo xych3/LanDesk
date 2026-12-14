@@ -5,7 +5,7 @@ namespace LanDesk;
 
 internal sealed record DesktopPreferences
 {
-    private static readonly string FilePath = Path.Combine(PortableData.Root, "settings.json");
+    private static string FilePath => Path.Combine(PortableData.Root, "settings.json");
 
     internal const int MaximumClipboardMinutes = 7 * 24 * 60;
     internal const int MaximumAutomaticFileMiB = 16 * 1024;
@@ -46,7 +46,7 @@ internal sealed record DesktopPreferences
     public bool PasteReceivedFiles { get; init; } = true;
 
     // Screen & notifications
-    public int EdgeDelayMs { get; init; } = 60;
+    public int EdgeDelayMs { get; init; }
     public int CornerDeadzoneDip { get; init; } = 48;
     public int MouseSensitivity { get; init; } = 100;
     public int RecoveryHotkey { get; init; } = 1; // 0: Ctrl+Alt+F12, 1: Ctrl+Alt+Home, 2: Ctrl+Alt+End, 3: Ctrl+Alt+Pause
@@ -56,7 +56,7 @@ internal sealed record DesktopPreferences
     public bool NotifyText { get; init; }
     public bool NotifyImages { get; init; } = true;
     public bool NotifyFiles { get; init; } = true;
-    public bool CompactNotifications { get; init; }
+    public bool CompactNotifications { get; init; } = true;
     internal bool ShouldNotify(NoticeKind kind) => kind == NoticeKind.Warning || (CompletionNotifications && kind switch
     {
         NoticeKind.Text => NotifyText,
@@ -162,7 +162,7 @@ internal sealed record DesktopPreferences
                 settings = settings with { MaxImageMiB = 24 };
             if (settings.ClipboardMaxFiles is < 1 or > 100)
                 settings = settings with { ClipboardMaxFiles = DefaultClipboardMaxFiles };
-            if (settings.Inbox is { } inbox) PortableData.CheckInbox(inbox);
+            if (path != null && settings.Inbox is { } inbox) PortableData.CheckInbox(inbox);
             return !settings.ValuesValid ? new DesktopPreferences() : settings;
         }
         catch (FileNotFoundException) { return new DesktopPreferences(); }

@@ -22,6 +22,7 @@ internal static partial class TestSuiteProgram
     {
         if (args is ["--pipe-probe", var endpoint, var owner])
             return PipeProbeAsync(Guid.ParseExact(endpoint, "N"), int.Parse(owner)).GetAwaiter().GetResult();
+        if (args is ["--storage", var volume]) return ProbeStorage(volume);
         if (args is ["--portable-profile", var mode]) return ProbePortable(mode);
         if (args is ["--clipboard-station"]) return ClipboardStation();
         if (args is ["--wired", var role, var local, var remote, var port])

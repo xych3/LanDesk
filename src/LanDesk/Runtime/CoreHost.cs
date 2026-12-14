@@ -30,6 +30,7 @@ internal sealed class CoreHost(CoreCommand start)
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var cmd = await CoreProtocol.ReadAsync<CoreCommand>(pipe, deadline.Token);
         if (cmd is not { Op: CoreOp.Start, Prefs: not null }) return;
+        PortableData.Prepare(cmd.UserProfile, cmd.AlternateInbox);
         var host = new CoreHost(cmd);
         var session = host.ServeAsync(pipe, stop);
         if (await Task.WhenAny(session, exited).ConfigureAwait(false) == exited)
