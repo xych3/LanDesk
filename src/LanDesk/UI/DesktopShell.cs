@@ -212,7 +212,8 @@ internal sealed partial class DesktopShell : Form
             BeginInvoke(() =>
             {
                 if (IsDisposed) return;
-                if (preferences.PeerEndpoints?.GetValueOrDefault(pin) != endpoint)
+                if (preferences.PeerEndpoints?.GetValueOrDefault(pin) != endpoint &&
+                    preferences.DirectEndpoints?.GetValueOrDefault(pin) != endpoint)
                     SavePreferencesQuietly(preferences.WithPeerEndpoint(pin, endpoint));
                 // Sync the displayed local adapter when a peer actively connects over Direct Ethernet / Wired LAN!
                 var sep = endpoint.LastIndexOf(':');

@@ -237,7 +237,7 @@ internal static class LanDiscovery
     }
 
     internal static async Task<Dictionary<string, List<(IPAddress Address, int Port)>>> DiscoverTrustedPeersAsync(
-        byte[] ownPin, IReadOnlyList<byte[]> targetPins, CancellationToken token)
+        byte[] ownPin, IReadOnlyList<byte[]> targetPins, CancellationToken token, bool directOnly = false)
     {
         var results = new Dictionary<string, List<(IPAddress Address, int Port)>>(StringComparer.OrdinalIgnoreCase);
         if (targetPins.Count == 0) return results;
@@ -247,7 +247,7 @@ internal static class LanDiscovery
 
         var gate = new object();
         var directReady = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var sockets = OpenBoundProbeSockets();
+        var sockets = OpenBoundProbeSockets(directOnly);
         try
         {
             await SendProbesAsync(sockets, query, token).ConfigureAwait(false);
@@ -263,7 +263,9 @@ internal static class LanDiscovery
                         var received = await entry.Socket.ReceiveAsync(timeout.Token).ConfigureAwait(false);
                         foreach (var pin in targetPins)
                         {
-                            if (!TryParsePeerReply(received.Buffer, nonce, pin, out var ip, out var port))
+                            if (!TryParsePeerReply(received.Buffer, nonce, pin, out var ip, out var port) ||
+                                !ip.Equals(received.RemoteEndPoint.Address) ||
+                                (directOnly && !ConnectionRuntime.IsApipa(ip)))
                                 continue;
                             var pinHex = Convert.ToHexString(pin);
                             var allDirect = false;
@@ -303,13 +305,13 @@ internal static class LanDiscovery
         return results;
     }
 
-    private static List<(UdpClient Socket, IPAddress? Broadcast)> OpenBoundProbeSockets()
+    private static List<(UdpClient Socket, IPAddress? Broadcast)> OpenBoundProbeSockets(bool directOnly = false)
     {
         var list = new List<(UdpClient, IPAddress?)>();
         var bindings = ConnectionRuntime.LocalBindings();
         foreach (var binding in bindings)
         {
-            if (binding.IsVirtual) continue;
+            if (binding.IsVirtual || (directOnly && !binding.IsDirectEthernet)) continue;
             try
             {
                 var udp = new UdpClient(new IPEndPoint(binding.Address, 0)) { EnableBroadcast = true };
@@ -317,7 +319,7 @@ internal static class LanDiscovery
             }
             catch (SocketException) { }
         }
-        if (list.Count == 0)
+        if (!directOnly && list.Count == 0)
         {
             var fallback = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
             fallback.Client.Bind(new IPEndPoint(IPAddress.Any, 0));

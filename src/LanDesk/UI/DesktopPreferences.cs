@@ -29,6 +29,7 @@ internal sealed record DesktopPreferences
     public int Port { get; init; } = DefaultPort;
     public bool EnableLanDiscovery { get; init; } = true;
     public Dictionary<string, string>? PeerAliases { get; init; }
+    public Dictionary<string, string>? DirectEndpoints { get; init; }
     public Dictionary<string, string>? PeerEndpoints { get; init; } // Pin -> "IPv4:Port"
     public Dictionary<string, GridSlot>? GridPositions { get; init; } // Pin -> (Row, Col) in 3x4 grid
     public long GridRevision { get; init; }
@@ -114,8 +115,16 @@ internal sealed record DesktopPreferences
         var map = PeerEndpoints is null
             ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(PeerEndpoints, StringComparer.OrdinalIgnoreCase);
-        map[pin.ToUpperInvariant()] = endpoint;
-        return this with { PeerEndpoints = map };
+        var key = pin.ToUpperInvariant();
+        var direct = DirectEndpoints is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(DirectEndpoints, StringComparer.OrdinalIgnoreCase);
+        static bool Wired(string? text) => text != null && System.Net.IPEndPoint.TryParse(text, out var ep) && ConnectionRuntime.IsApipa(ep.Address);
+        if (Wired(map.GetValueOrDefault(key))) direct[key] = map[key];
+        if (Wired(endpoint)) direct[key] = endpoint;
+        else map[key] = endpoint;
+        if (!map.ContainsKey(key) || Wired(map[key])) map[key] = endpoint;
+        return this with { PeerEndpoints = map, DirectEndpoints = direct };
     }
 
     internal DesktopPreferences WithoutPeer(string pin)
@@ -125,9 +134,11 @@ internal sealed record DesktopPreferences
         aliases?.Remove(key);
         var endpoints = PeerEndpoints is null ? null : new Dictionary<string, string>(PeerEndpoints, StringComparer.OrdinalIgnoreCase);
         endpoints?.Remove(key);
+        var direct = DirectEndpoints is null ? null : new Dictionary<string, string>(DirectEndpoints, StringComparer.OrdinalIgnoreCase);
+        direct?.Remove(key);
         var grid = GridPositions is null ? null : new Dictionary<string, GridSlot>(GridPositions, StringComparer.OrdinalIgnoreCase);
         grid?.Remove(key);
-        return this with { PeerAliases = aliases, PeerEndpoints = endpoints, GridPositions = grid };
+        return this with { PeerAliases = aliases, PeerEndpoints = endpoints, DirectEndpoints = direct, GridPositions = grid };
     }
 
     internal DesktopPreferences WithoutPeerAlias(string pin) => WithoutPeer(pin);

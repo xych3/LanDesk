@@ -56,6 +56,8 @@ internal static partial class TestSuiteProgram
         }
         RunSync("Portable data, identity and history after moving the folder", PortableWorkflow);
         RunSync("Detached Windows firewall rules match one application and adapter", DetachedFirewallRules);
+        RunSync("Direct and fallback addresses, heartbeat RTT and firewall policy", LinkPolicy);
+        RunSync("Negotiated TLS link upgrade and busy refusal", () => UpgradeHandshakeAsync().GetAwaiter().GetResult());
         if (args.Contains("--portable")) return failed == 0 ? 0 : 1;
         if (!args.Contains("--product"))
         {

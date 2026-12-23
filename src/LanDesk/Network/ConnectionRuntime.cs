@@ -25,7 +25,7 @@ internal sealed record PeerRuntimeInfo(
     PeerLinkStatus LinkStatus,
     bool ActiveFocus,
     string? Endpoint,
-    string StatusText);
+    string StatusText, string? Quality = null);
 
 internal sealed record ConnectionState(
     ConnectionPhase Phase,
@@ -50,7 +50,7 @@ internal sealed record LocalBinding(
     bool IsHotspot,
     bool IsDirectEthernet,
     bool IsWiredEthernet,
-    bool IsVirtual)
+    bool IsVirtual, bool IsWireless = false)
 {
     public override string ToString() => IsDirectEthernet
         ? $"{Interface}（网线直连） · {Address}"
@@ -217,7 +217,7 @@ internal static class ConnectionRuntime
                     bcast = new IPAddress(b);
                 }
                 list.Add(new LocalBinding(name, desc, unicast.Address, bcast, unicast.IPv4Mask,
-                    isHotspot, IsDirectEthernet: isApipa && isEthernet, IsWiredEthernet: isEthernet && !isApipa, isVirtual));
+                    isHotspot, IsDirectEthernet: isApipa && isEthernet, IsWiredEthernet: isEthernet && !isApipa, isVirtual, adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211));
             }
         }
         return list
@@ -341,6 +341,11 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         internal required string Pin;
         internal required string Name;
         internal string? Endpoint;
+        internal string? SavedDirect;
+        internal string? SavedLan;
+        internal Task? UpgradeTask;
+        internal long NextUpgrade;
+        internal string? LastQuality;
         internal IPEndPoint[]? DiscoveredEndpoints;
         internal long DiscoveredTick;
         internal long SessionToken;
@@ -472,6 +477,8 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                 if (p.DialTask is { } dial)
                     try { await dial.ConfigureAwait(false); }
                     catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error)) { }
+            foreach (var p in peers.Values)
+                if (p.UpgradeTask is { } upgrade) await upgrade.ConfigureAwait(false);
             NetworkChange.NetworkAddressChanged -= OnNetChange;
             SystemEvents.PowerModeChanged -= OnPowerChange;
             var pw = Interlocked.Exchange(ref pairingWindow, null);
@@ -521,7 +528,9 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             {
                 Pin = p,
                 Name = options.Desktop.GetPeerDisplayName(p),
-                Endpoint = options.Desktop.PeerEndpoints?.GetValueOrDefault(p)
+                Endpoint = options.Desktop.PeerEndpoints?.GetValueOrDefault(p),
+                SavedLan = options.Desktop.PeerEndpoints?.GetValueOrDefault(p),
+                SavedDirect = options.Desktop.DirectEndpoints?.GetValueOrDefault(p)
             });
         }
 
@@ -696,7 +705,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             var trustedPins = identity.LoadPeers();
             if (trustedPins.Length == 0) return null;
             secured = await PinnedTls.AcceptAsync(stream, identity.Certificate, trustedPins,
-                [PinnedTls.ControlProtocol, PinnedTls.DataProtocol], token).ConfigureAwait(false);
+                [PinnedTls.ControlProtocol, PinnedTls.DataProtocol, PinnedTls.UpgradeProtocol], token).ConfigureAwait(false);
             var peerBytes = PinnedTls.PeerPin(secured);
             var peerHex = Convert.ToHexString(peerBytes);
 
@@ -708,10 +717,20 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                 return new BoundedListener.AdmittedConnection(secured, runData);
             }
 
-            var hello = await HelloAsync(secured, options.Desktop.EffectiveDisplayName, CurrentTopology, token).ConfigureAwait(false);
             var remoteEp = (IPEndPoint)accepted.Client.RemoteEndPoint!;
+            var localIp = ((IPEndPoint)accepted.Client.LocalEndPoint!).Address;
+            var upgrade = secured.NegotiatedApplicationProtocol == PinnedTls.UpgradeProtocol;
+            var previousControl = upgrade ? peers.GetValueOrDefault(peerHex)?.Control : null;
+            if (upgrade && (!options.Desktop.EnableLanDiscovery || !ConnectionRuntime.IsApipa(remoteEp.Address) ||
+                !ConnectionRuntime.LocalBindings().Any(b => b.IsDirectEthernet && b.Address.Equals(localIp)) ||
+                !peers.TryGetValue(peerHex, out var prior) || !CanPromote(prior)))
+                throw new IOException("当前链路暂不切换。");
+            var hello = await HelloAsync(secured, options.Desktop.EffectiveDisplayName, CurrentTopology, token).ConfigureAwait(false);
+            if (upgrade && !await ConfirmSwitchAsync(secured, () => options.Desktop.EnableLanDiscovery &&
+                peers.TryGetValue(peerHex, out var p) && ReferenceEquals(previousControl, p.Control) && CanPromote(p), token).ConfigureAwait(false))
+                throw new IOException("对端暂缓切换。");
             return new BoundedListener.AdmittedConnection(secured, lifetime =>
-                RunPeerSessionAsync(peerBytes, peerHex, hello, remoteEp, isInbound: true, lifetime));
+                RunPeerSessionAsync(peerBytes, peerHex, hello, remoteEp, isInbound: true, lifetime, localIp));
         }
         catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error))
         {
@@ -768,23 +787,62 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
     private async Task MaintainPeerConnectionsAsync(CancellationToken token)
     {
         var lastDiscovery = 0L;
+        var lastCheck = 0L;
+        var lastMetrics = 0L;
         while (!token.IsCancellationRequested)
         {
             try
             {
                 if (lastAppliedMask < 0 && !agent.Failure.IsCompleted)
                     await RefreshAgentMaskAsync(token).ConfigureAwait(false);
+                if (Stopwatch.GetElapsedTime(lastMetrics).TotalSeconds >= 3)
+                {
+                    lastMetrics = Stopwatch.GetTimestamp();
+                    var changed = false;
+                    foreach (var p in peers.Values)
+                    {
+                        var quality = p.Control?.LinkQuality;
+                        if (p.LastQuality == quality) continue;
+                        p.LastQuality = quality;
+                        changed = true;
+                    }
+                    if (changed) PublishSummary();
+                }
+                if (options.Desktop.EnableLanDiscovery && Stopwatch.GetElapsedTime(lastCheck).TotalSeconds >= 10)
+                {
+                    lastCheck = Stopwatch.GetTimestamp();
+                    var eligible = peers.Values.Where(p => CanPromote(p) && p.NextUpgrade <= lastCheck &&
+                        p.UpgradeTask?.IsCompleted != false && string.CompareOrdinal(LocalPin, p.Pin) < 0).ToArray();
+                    if (eligible.Length > 0 && ConnectionRuntime.LocalBindings().Any(b => b.IsDirectEthernet))
+                    {
+                        var found = await LanDiscovery.DiscoverTrustedPeersAsync(identity.Fingerprint,
+                            eligible.Select(p => Convert.FromHexString(p.Pin)).ToArray(), token, directOnly: true).ConfigureAwait(false);
+                        foreach (var p in eligible)
+                        {
+                            if (!CanPromote(p) || !options.Desktop.EnableLanDiscovery) continue;
+                            IPEndPoint target;
+                            if (found.TryGetValue(p.Pin, out var endpoints) && endpoints.Count > 0)
+                                target = new IPEndPoint(endpoints[0].Address, endpoints[0].Port);
+                            else if (!TryParseEndpoint(p.SavedDirect, out target) || !ConnectionRuntime.IsApipa(target.Address))
+                                continue;
+                            p.NextUpgrade = Stopwatch.GetTimestamp() + 45 * Stopwatch.Frequency;
+                            p.UpgradeTask = UpgradeAsync(p, target, token);
+                        }
+                    }
+                }
                 var offlinePeers = peers.Values
                     .Where(p => p.Control is null && !p.Connecting && Stopwatch.GetTimestamp() >= p.NextRetryTick)
                     .ToArray();
 
                 if (offlinePeers.Length > 0)
                 {
+                    var hasCable = ConnectionRuntime.LocalBindings().Any(b => b.IsDirectEthernet);
                     // Run 1 lightweight multi-interface UDP sweep every 3s (or immediately on manual refresh) when any peer is offline
                     Dictionary<string, List<(IPAddress Address, int Port)>> discovered = [];
                     var forcedSweep = Interlocked.Exchange(ref forceDiscoveryFlag, 0) != 0;
                     if (options.Desktop.EnableLanDiscovery &&
-                        (forcedSweep || offlinePeers.Any(p => p.ConsecutiveFailures > 0 || !TryParseEndpoint(p.Endpoint, out _))) &&
+                        (forcedSweep || offlinePeers.Any(p => p.ConsecutiveFailures > 0 || !TryParseEndpoint(p.Endpoint, out _)) ||
+                         (hasCable && offlinePeers.Any(p => p.SavedDirect is null))) &&
                         (forcedSweep || lastDiscovery == 0 || Stopwatch.GetElapsedTime(lastDiscovery) >= TimeSpan.FromMilliseconds(3000)))
                     {
                         lastDiscovery = Stopwatch.GetTimestamp();
@@ -805,6 +863,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         void AddCandidate(IPAddress ip, int port)
                         {
+                            if (!hasCable && ConnectionRuntime.IsApipa(ip)) return;
                             var key = $"{ip}:{port}";
                             if (seen.Add(key)) candidates.Add(new IPEndPoint(ip, port));
                         }
@@ -815,8 +874,9 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                         {
                             foreach (var ep in cached) AddCandidate(ep.Address, ep.Port);
                         }
-                        if (TryParseEndpoint(peer.Endpoint, out var saved))
-                            AddCandidate(saved.Address, saved.Port);
+                        foreach (var address in new[] { peer.Endpoint, peer.SavedDirect, peer.SavedLan })
+                            if (TryParseEndpoint(address, out var saved))
+                                AddCandidate(saved.Address, saved.Port);
 
                         if (candidates.Count == 0)
                         {
@@ -859,6 +919,45 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         }
     }
 
+    private static bool CanPromote(PeerConnectionState peer) =>
+        peer.Control is { CanMigrate: true } && !peer.IsDirectEthernet;
+
+    // Both peers verify the new TLS channel before retiring the current one.
+    // A refused upgrade, busy peer or old client leaves the original channel intact.
+    internal static async Task<bool> ConfirmSwitchAsync(Stream stream, Func<bool> idle, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        var local = idle();
+        var packet = new byte[] { local ? (byte)1 : (byte)0 };
+        await stream.WriteAsync(packet, deadline.Token).ConfigureAwait(false);
+        await stream.ReadExactlyAsync(packet, deadline.Token).ConfigureAwait(false);
+        return local && packet[0] == 1;
+    }
+
+    private async Task UpgradeAsync(PeerConnectionState peer, IPEndPoint target, CancellationToken token)
+    {
+        var original = peer.Control;
+        try
+        {
+            var pin = Convert.FromHexString(peer.Pin);
+            using var tcp = await DialAsync(target.Address, target.Port, token, 900).ConfigureAwait(false);
+            var local = ((IPEndPoint)tcp.Client.LocalEndPoint!).Address;
+            if (!ConnectionRuntime.LocalBindings().Any(b => b.IsDirectEthernet && b.Address.Equals(local))) return;
+            using var secured = await PinnedTls.ConnectAsync(tcp.GetStream(), identity.Certificate, [pin],
+                PinnedTls.UpgradeProtocol, token).ConfigureAwait(false);
+            var hello = await HelloAsync(secured, options.Desktop.EffectiveDisplayName, CurrentTopology, token).ConfigureAwait(false);
+            if (!await ConfirmSwitchAsync(secured, () => ReferenceEquals(peer.Control, original) &&
+                CanPromote(peer) && options.Desktop.EnableLanDiscovery, token).ConfigureAwait(false)) return;
+            await RunPeerSessionAsync(pin, peer.Pin, hello, target, false, token, local).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error) || error is ObjectDisposedException or NetworkInformationException)
+        {
+            if (options.Desktop.SaveDiagnostics && !token.IsCancellationRequested)
+                identity.WriteMeasurement($"upgrade: {error.GetType().Name}");
+        }
+    }
+
     private async Task DialPeerCandidatesAsync(PeerConnectionState peer, IPEndPoint[] candidates, CancellationToken token)
     {
         var lastTried = candidates[0];
@@ -887,7 +986,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                     peer.BackoffMs = 500;
                     peer.ConsecutiveFailures = 0;
 
-                    await RunPeerSessionAsync(pinBytes, peer.Pin, hello, target, isInbound: false, token).ConfigureAwait(false);
+                    await RunPeerSessionAsync(pinBytes, peer.Pin, hello, target, isInbound: false, token, ((IPEndPoint)tcp.Client.LocalEndPoint!).Address).ConfigureAwait(false);
                     return;
                 }
                 catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error) && !token.IsCancellationRequested)
@@ -918,29 +1017,29 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
     }
 
     private async Task RunPeerSessionAsync(byte[] peerBytes, string peerHex, HelloResult hello,
-        IPEndPoint remoteEp, bool isInbound, CancellationToken token)
+        IPEndPoint remoteEp, bool isInbound, CancellationToken token, IPAddress localIp)
     {
         if (!peers.TryGetValue(peerHex, out var state)) return;
+        var binding = ConnectionRuntime.LocalBindings().FirstOrDefault(b => b.Address.Equals(localIp));
+        var direct = binding?.IsDirectEthernet == true && ConnectionRuntime.IsApipa(remoteEp.Address);
         // The lower fingerprint's outgoing connection wins simultaneous dials on BOTH ends.
         // A new authenticated connection in the same direction replaces a half-open old one.
         await state.Ownership.RunAsync(peerHex, async ownerToken =>
         {
             if (!peers.TryGetValue(peerHex, out var current) || !ReferenceEquals(current, state)) return;
-            await RunOwnedSessionAsync(state, peerBytes, peerHex, hello, remoteEp, isInbound, ownerToken)
+            await RunOwnedSessionAsync(state, peerBytes, peerHex, hello, remoteEp, isInbound, ownerToken, binding, direct)
                 .ConfigureAwait(false);
         }, token, () =>
         {
             if (state.Control is null) return true;
-            var direct = ConnectionRuntime.IsApipa(remoteEp.Address);
             if (direct != state.IsDirectEthernet) return direct;
             return state.Inbound == isInbound || isInbound == (string.CompareOrdinal(LocalPin, peerHex) > 0);
         }).ConfigureAwait(false);
     }
 
     private async Task RunOwnedSessionAsync(PeerConnectionState state, byte[] peerBytes, string peerHex,
-        HelloResult hello, IPEndPoint remoteEp, bool isInbound, CancellationToken token)
+        HelloResult hello, IPEndPoint remoteEp, bool isInbound, CancellationToken token, LocalBinding? binding, bool newIsDirect)
     {
-        var newIsDirect = ConnectionRuntime.IsApipa(remoteEp.Address);
 
         var myToken = Interlocked.Increment(ref nextSessionToken);
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -960,8 +1059,9 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             files);
 
         var linkKind = newIsDirect ? "网线直连"
-            : ConnectionRuntime.FindBestBindingForTarget(remoteEp.Address)?.IsWiredEthernet == true ? "有线局域网"
-            : "局域网";
+            : binding?.IsWiredEthernet == true ? "有线局域网"
+            : binding?.IsHotspot == true ? "热点"
+            : binding?.IsWireless == true ? "Wi-Fi" : binding?.IsVirtual == true ? "虚拟网卡" : "局域网";
 
         state.SessionToken = myToken;
         state.Cancel = sessionCts;
@@ -987,7 +1087,9 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                     .ConfigureAwait(false) == control.Ready && !run.IsCompleted)
                 {
                     state.EverConnected = true;
-                    state.Status = $"已连接（{linkKind}） · {remoteEp.Address}";
+                    if (newIsDirect) state.SavedDirect = state.Endpoint;
+                    else state.SavedLan = state.Endpoint;
+                    state.Status = linkKind;
                     files.ConnectionChanged(true);
                     await RefreshAgentMaskAsync(sessionCts.Token, force: true).ConfigureAwait(false);
                     PublishSummary();
@@ -1198,7 +1300,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                     ? PeerLinkStatus.Reconnecting
                     : PeerLinkStatus.Offline;
             var activeFocus = p.Control is { HasActiveFocus: true };
-            snap[p.Pin] = new PeerRuntimeInfo(p.Pin, p.Name, isUp, linkStatus, activeFocus, p.Endpoint, p.Status);
+            snap[p.Pin] = new PeerRuntimeInfo(p.Pin, p.Name, isUp, linkStatus, activeFocus, p.Endpoint, p.Status, isUp ? p.Control?.LinkQuality : null);
         }
         var total = peers.Count;
         options.Connected = onlineCount > 0;
@@ -1298,7 +1400,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         var sep = text.LastIndexOf(':');
         if (sep <= 0 || sep >= text.Length - 1) return false;
         if (!IPAddress.TryParse(text[..sep], out var ip) || !int.TryParse(text[(sep + 1)..], out var port)) return false;
-        if (port is < 1024 or > 65535) return false;
+        if (port is < 1024 or > 65535 || ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip)) return false;
         ep = new IPEndPoint(ip, port);
         return true;
     }

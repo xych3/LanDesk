@@ -1162,6 +1162,7 @@ internal sealed partial class DesktopShell
             {
                 PeerAliases = preferences.PeerAliases,
                 PeerEndpoints = preferences.PeerEndpoints,
+                DirectEndpoints = preferences.DirectEndpoints,
                 GridPositions = preferences.GridPositions,
                 GridRevision = preferences.GridRevision
             };
@@ -1750,6 +1751,10 @@ internal sealed partial class DesktopShell
         return deviceKeys;
     }
 
+    private readonly Dictionary<string, Label> linkLabels = new();
+    private static string LinkText(PeerRuntimeInfo info) =>
+        info.Quality is { } quality ? $"{info.StatusText} · {quality} · {info.Endpoint}" : $"{info.StatusText} · {info.Endpoint}";
+
     private void RefreshTrustedDevices(bool force = false)
     {
         var known = KnownDeviceKeys(force);
@@ -1775,7 +1780,15 @@ internal sealed partial class DesktopShell
             }
         }
         var sig = hc.ToHashCode();
-        if (!force && sig == lastTrustedDevicesSig) return;
+        if (!force && sig == lastTrustedDevicesSig)
+        {
+            if (runtimePeers != null)
+                foreach (var (pin, label) in linkLabels)
+                    if (runtimePeers.TryGetValue(pin, out var item) && item.Connected && !label.IsDisposed)
+                        label.Text = LinkText(item);
+            return;
+        }
+        linkLabels.Clear();
         lastTrustedDevicesSig = sig;
 
         DeskStyle.SetRedraw(trustedDevicesFlow, false);
@@ -1873,7 +1886,9 @@ internal sealed partial class DesktopShell
                 var subText = !string.IsNullOrWhiteSpace(epText)
                     ? $"{epText}  ·  {statusLabel}"
                     : statusLabel;
+                if (rt?.Connected == true) subText = LinkText(rt);
                 var sub = DeskStyle.Label(subText, DeskStyle.MonoSmall, DeskStyle.Muted);
+                linkLabels[pin] = sub;
                 sub.AutoSize = false;
                 sub.AutoEllipsis = true;
                 sub.Dock = DockStyle.Fill;

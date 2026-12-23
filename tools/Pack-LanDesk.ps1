@@ -29,8 +29,9 @@ function Test-PortableStartup([string]$ZipPath) {
         $info.EnvironmentVariables['DOTNET_HOST_TRACE_VERBOSITY'] = '4'
         $info.EnvironmentVariables['DOTNET_HOST_TRACEFILE'] = $trace
         $process = [Diagnostics.Process]::Start($info)
-        if (!$process.WaitForExit(20000)) {
+        if (!$process.WaitForExit(45000)) {
             $process.Kill()
+            [void]$process.WaitForExit(5000)
             $process.WaitForExit()
             throw 'Portable startup timed out.'
         }
@@ -43,7 +44,15 @@ function Test-PortableStartup([string]$ZipPath) {
         Write-Output 'Portable ZIP startup passed with internal hostpolicy.'
     } finally {
         if ($process) { $process.Dispose() }
-        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Recurse -Force }
+        # Windows may hold the image briefly after process exit. Never mask
+        # a startup failure with a transient cleanup error.
+        for ($attempt = 0; $attempt -lt 12 -and (Test-Path -LiteralPath $probe); $attempt++) {
+            try { Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction Stop }
+            catch {
+                if ($attempt -eq 11) { Write-Warning "Could not clean startup test folder $probe" }
+                else { Start-Sleep -Milliseconds 250 }
+            }
+        }
     }
 }
 

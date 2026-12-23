@@ -31,6 +31,17 @@ internal static partial class TestSuiteProgram
             using var tls = listen ? await PinnedTls.AcceptAsync(tcp.GetStream(), identity.Certificate, pin, ct) :
                 await PinnedTls.ConnectAsync(tcp.GetStream(), identity.Certificate, pin, ct);
             Console.WriteLine($"authenticated {tls.SslProtocol}");
+            // Keep the initial authenticated stream until a second connection
+            // has completed the same ALPN, hello and consent as a promotion.
+            using var replacement = listen ? await listener.AcceptTcpClientAsync(ct) : new TcpClient(new IPEndPoint(local, 0));
+            if (!listen) await replacement.ConnectAsync(remote, port, ct);
+            Assert(((IPEndPoint)replacement.Client.RemoteEndPoint!).Address.Equals(remote), "unexpected replacement peer");
+            ConnectionRuntime.ConfigureKeepAlive(replacement);
+            using var upgraded = listen
+                ? await PinnedTls.AcceptAsync(replacement.GetStream(), identity.Certificate, [pin],
+                    [PinnedTls.ControlProtocol, PinnedTls.DataProtocol, PinnedTls.UpgradeProtocol], ct)
+                : await PinnedTls.ConnectAsync(replacement.GetStream(), identity.Certificate, [pin], PinnedTls.UpgradeProtocol, ct);
+            Assert(upgraded.NegotiatedApplicationProtocol == PinnedTls.UpgradeProtocol, "wrong replacement protocol");
             var auth = new DataAuthorizations();
             var data = listen ? BoundedListener.RunEstablishedAsync(listener, async (client, token) =>
             {
@@ -50,7 +61,10 @@ internal static partial class TestSuiteProgram
             await using var files = new FileTransferSession(identity, options, listen ? auth : null,
                 new IPEndPoint(remote, port), pin, clip.ReadSnapshot, () => clip.CurrentStamp,
                 clip.PublishText, clip.PublishImage, clip.PublishFiles);
-            var hello = await MeshCoordinator.ExchangeHelloAsync(tls, role, topo, port, ct);
+            var hello = await MeshCoordinator.ExchangeHelloAsync(upgraded, role, topo, port, ct);
+            Assert(await MeshCoordinator.ConfirmSwitchAsync(upgraded, () => true, ct), "switch refused");
+            tls.Dispose();
+            Console.WriteLine($"upgraded {upgraded.SslProtocol}");
             Assert(hello.ListenPort == port && hello.RemoteName == (listen ? "send" : "receive"), "peer hello");
             var control = new ControlSession(remoteId, hello.Channel, agent,
                 new MockMesh(identity.FingerprintHex, topo), Console.WriteLine, files);
@@ -85,6 +99,8 @@ internal static partial class TestSuiteProgram
                         Assert(control.HasActiveFocus, "input unexpectedly released under load");
                     }
                     Assert(clip.LastPublishedText == "verified" && events > 80, "no integrity acknowledgement");
+                    Assert(!control.CanMigrate && control.LinkQuality != null, "active session migration or missing RTT");
+                    Console.WriteLine(control.LinkQuality);
                     Console.WriteLine($"128 MiB, {elapsed.Elapsed.TotalSeconds:F2}s, {events} input samples");
                     await run.WaitAsync(TimeSpan.FromSeconds(5));
                     Assert(agent.ReleaseCount != 0 && !control.HasActiveFocus, "disconnect did not release input");

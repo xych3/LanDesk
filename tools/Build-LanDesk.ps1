@@ -5,6 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$DotNet = 'dotnet',
+    [string]$PackageDirectory,
     [Parameter(Mandatory)][string]$BoringSslSource
 )
 $ErrorActionPreference = 'Stop'
@@ -51,7 +52,9 @@ try {
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $publish 'LANDESK-LICENSE.txt')
     $productVersion = (Get-Item -LiteralPath "$publish/LanDesk.exe").VersionInfo.ProductVersion
     if ($productVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a release version." }
-    & (Join-Path $PSScriptRoot 'Pack-LanDesk.ps1') -Published $publish -Destination (Join-Path $output "LanDesk-v$productVersion-win-x64.zip")
+    if (!$PackageDirectory) { $PackageDirectory = $output }
+    [void][IO.Directory]::CreateDirectory($PackageDirectory)
+    & (Join-Path $PSScriptRoot 'Pack-LanDesk.ps1') -Published $publish -Destination (Join-Path $PackageDirectory "LanDesk-v$productVersion-win-x64.zip")
 }
 finally {
     Pop-Location

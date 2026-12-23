@@ -51,6 +51,11 @@ internal sealed class ControlSession(
 
     private long remoteActivity = Stopwatch.GetTimestamp();
     private long lastProbe;
+    private readonly LinkSamples samples = new();
+    internal string? LinkQuality => samples.Summary;
+    internal bool CanMigrate => Ready.IsCompletedSuccessfully && !HasActiveFocus &&
+        transfers?.BusyForMigration != true && Stopwatch.GetElapsedTime(Volatile.Read(ref lastBusy)) >= TimeSpan.FromSeconds(3);
+    private long lastBusy = Stopwatch.GetTimestamp();
     private long handoffStarted;
     private long lastSummary = Stopwatch.GetTimestamp();
     private ulong sequence;
@@ -113,6 +118,7 @@ internal sealed class ControlSession(
             var duration = Stopwatch.GetElapsedTime(tickStart);
             if (duration.TotalMilliseconds >= 150) Report($"传输消息处理 {duration.TotalMilliseconds:F0} ms");
             if (transfers.Negotiated && ready.TrySetResult()) Report("双向控制通道已就绪。");
+            if (transfers.BusyForMigration) Volatile.Write(ref lastBusy, Stopwatch.GetTimestamp());
             if (!transferFrames.Reader.TryPeek(out _))
                 await transferWake.WaitAsync(40, token).ConfigureAwait(false);
         }
@@ -120,6 +126,7 @@ internal sealed class ControlSession(
 
     internal void PostLocalEdgeCross(EdgeDirection exitDir, int pos, long captured)
     {
+        Volatile.Write(ref lastBusy, Stopwatch.GetTimestamp());
         incoming.Writer.TryWrite(new Work(WorkKind.LocalEdge, EdgeDir: exitDir, Pos: pos, Captured: captured));
     }
 
@@ -168,6 +175,7 @@ internal sealed class ControlSession(
             {
                 if (transfers is not null && IsTransfer(frame.Message))
                 {
+                    Volatile.Write(ref lastBusy, Stopwatch.GetTimestamp());
                     if (!transferFrames.Writer.TryWrite(frame))
                         throw new IOException("传输消息积压，重新建立会话。");
                     WakeTransfers();
@@ -341,11 +349,13 @@ internal sealed class ControlSession(
 
         // BOTH controller and target probe symmetrically while RemoteActive so neither side's FocusSession lease can expire mid-use!
         var active = focus.Phase == FocusPhase.RemoteActive;
+        if (HasActiveFocus || transfers?.BusyForMigration == true) Volatile.Write(ref lastBusy, Stopwatch.GetTimestamp());
         var interval = active ? FocusSession.PingInterval : FocusSession.IdlePingInterval;
         if (Stopwatch.GetElapsedTime(lastProbe) >= interval)
         {
             var probeEpoch = active ? focus.Epoch : 0UL;
-            var probeNonce = active ? focus.BeginProbe() : 0UL;
+            var probeNonce = active ? focus.BeginProbe() : (ulong)Stopwatch.GetTimestamp();
+            samples.Track(probeEpoch, probeNonce, Stopwatch.GetTimestamp());
             await SendAsync(ControlMessage.Ping, Words(probeEpoch, probeNonce), token).ConfigureAwait(false);
             lastProbe = Stopwatch.GetTimestamp();
         }
@@ -455,7 +465,11 @@ internal sealed class ControlSession(
         var exitMask = isFocusMsg ? data.Span[13] & 15 : 0;
         if (isFocusMsg && (position < -1 || position > 65535 || epoch == 0))
             throw new InvalidDataException("焦点消息坐标或纪元无效。");
-        if (isFocusMsg) transfers?.InputActivity();
+        if (isFocusMsg)
+        {
+            Volatile.Write(ref lastBusy, Stopwatch.GetTimestamp());
+            transfers?.InputActivity();
+        }
 
         switch (frame.Message)
         {
@@ -471,6 +485,7 @@ internal sealed class ControlSession(
                 }
                 break;
             case ControlMessage.Pong:
+                samples.Accept(epoch, BinaryPrimitives.ReadUInt64BigEndian(data.Span[8..]), Stopwatch.GetTimestamp());
                 if (focus.TryAcceptProbeReply(epoch, BinaryPrimitives.ReadUInt64BigEndian(data.Span[8..])) &&
                     !await TryFocusCommandAsync(AgentOp.Renew, 0, token).ConfigureAwait(false))
                     await RollBackFocusAsync(epoch, -1, EdgeDirection.Left, ControlMessage.FocusRelease, "本机输入代理租期已到期。", token)

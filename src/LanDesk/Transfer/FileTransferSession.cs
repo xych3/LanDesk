@@ -516,6 +516,11 @@ internal sealed class FileTransferSession(Identity identity, TransferOptions opt
     private ClipboardChannels? advertisedClipboard;
     private ClipboardChannels remoteClipboard;
     private bool remoteNegotiated;
+    internal bool BusyForMigration => Volatile.Read(ref preparing) is not null ||
+        Volatile.Read(ref outgoing) is not null || Volatile.Read(ref incoming) is not null ||
+        Volatile.Read(ref outgoingBlob) is not null || Volatile.Read(ref incomingBlob) is not null ||
+        Volatile.Read(ref readingClipboard) is not null || Volatile.Read(ref stagedOnCross) is not null ||
+        pendingOutgoingBlob.HasValue || pendingText.HasValue;
     internal bool Negotiated => remoteNegotiated && advertisedClipboard.HasValue;
     private ClipboardChannels watchingClipboard;
     private ClipboardFiles.Stamp observedClipboard;

@@ -9,6 +9,7 @@ namespace LanDesk.Protocol;
 public static class PinnedTls
 {
     public static readonly SslApplicationProtocol ControlProtocol = new("landesk-control/8");
+    internal static readonly SslApplicationProtocol UpgradeProtocol = new("landesk-upgrade/1");
     public static readonly SslApplicationProtocol DataProtocol = new("landesk-data/8");
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan ClockSkewAllowance = TimeSpan.FromHours(48);

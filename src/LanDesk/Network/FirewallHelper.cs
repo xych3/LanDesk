@@ -10,6 +10,21 @@ internal static class FirewallHelper
     private const int ProfilePrivate = 2;
     private const int ProfilePublic = 4;
 
+    internal static bool IncludesPort(string? ports, int target)
+    {
+        if (string.IsNullOrWhiteSpace(ports) || ports == "*") return true;
+        foreach (var part in ports.Split(','))
+        {
+            var range = part.Split('-');
+            if (int.TryParse(range[0], out var start) && (range.Length == 1 ? start == target :
+                range.Length == 2 && int.TryParse(range[1], out var end) && start <= target && target <= end)) return true;
+        }
+        return false;
+    }
+
+    internal static bool AllSources(string? scope) => string.IsNullOrWhiteSpace(scope) ||
+        scope.Split(',').Any(item => item.Trim() is "*" or "0.0.0.0/0" or "0.0.0.0/0.0.0.0" or "0.0.0.0-255.255.255.255");
+
     internal static FirewallStatus Inspect(string? interfaceAlias, int port, bool discoveryEnabled = true)
     {
         try
@@ -27,8 +42,9 @@ internal static class FirewallHelper
                 ConnectionRuntime.LocalBindings().Any(b => b.IsDirectEthernet &&
                     string.Equals(b.Interface, interfaceAlias, StringComparison.OrdinalIgnoreCase));
             var exe = Environment.ProcessPath ?? "";
-            var tcpPortText = port.ToString();
-            var udpPortText = LanDiscovery.DiscoveryPort.ToString();
+            var tcpBlocked = false;
+            var udpBlocked = false;
+            var restricted = false;
 
             var tcpAllowed = false;
             var udpAllowed = false;
@@ -39,16 +55,18 @@ internal static class FirewallHelper
                 try
                 {
                     if (!(bool)rule.Enabled) continue;
-                    if ((int)rule.Direction != 1 || (int)rule.Action != 1) continue;
+                    if ((int)rule.Direction != 1) continue;
+                    var deny = (int)rule.Action == 0;
                     var proto = (int)rule.Protocol;
-                    if (proto is not (6 or 17)) continue; // TCP=6, UDP=17
+                    if (proto is not (6 or 17 or 256)) continue; // TCP=6, UDP=17
 
                     string app = rule.ApplicationName ?? "";
                     if (!string.IsNullOrEmpty(exe) && !string.Equals(app, exe, StringComparison.OrdinalIgnoreCase)) continue;
 
-                    string localPorts = rule.LocalPorts ?? "";
-                    var targetPort = proto == 6 ? tcpPortText : udpPortText;
-                    if (localPorts != "*" && !localPorts.Split(',').Any(p => p.Trim() == targetPort)) continue;
+                    string localPorts = proto == 256 ? "*" : rule.LocalPorts ?? "";
+                    bool tcp = proto != 17 && IncludesPort(localPorts, port);
+                    bool udp = proto != 6 && IncludesPort(localPorts, LanDiscovery.DiscoveryPort);
+                    if (!tcp && !udp) continue;
 
                     // Verify interface scope: empty/null applies to all interfaces; otherwise must match selected interfaceAlias!
                     if (!MatchesInterface(rule.Interfaces, interfaceAlias)) continue;
@@ -57,21 +75,43 @@ internal static class FirewallHelper
                     var matchesActiveProfile = selectedIsDirectEthernet
                         ? (ruleProfiles & ProfilePublic) != 0
                         : (activeProfiles == 0 || (ruleProfiles & activeProfiles) != 0);
-                    if (proto == 6)
+                    if (!matchesActiveProfile)
                     {
-                        if (matchesActiveProfile) tcpAllowed = true;
-                        else if ((ruleProfiles & ProfilePrivate) != 0) hasPrivateOnlyTcp = true;
+                        if (!deny && tcp && (ruleProfiles & ProfilePrivate) != 0) hasPrivateOnlyTcp = true;
+                        continue;
                     }
-                    else if (proto == 17 && matchesActiveProfile)
+                    if (deny)
                     {
-                        udpAllowed = true;
+                        if (!AllSources((string?)rule.RemoteAddresses) || !AllSources((string?)rule.LocalAddresses) ||
+                            (string?)rule.RemotePorts is not (null or "" or "*"))
+                        {
+                            restricted = true;
+                            continue;
+                        }
+                        tcpBlocked |= tcp;
+                        udpBlocked |= udp;
+                    }
+                    else
+                    {
+                        tcpAllowed |= tcp;
+                        udpAllowed |= udp;
+                        string remote = rule.RemoteAddresses ?? "*";
+                        restricted |= !AllSources(remote) && !remote.Contains("LocalSubnet", StringComparison.OrdinalIgnoreCase);
                     }
                 }
                 catch { }
             }
 
+            if (tcpBlocked || (udpBlocked && discoveryEnabled))
+            {
+                var conflict = tcpBlocked && udpBlocked && discoveryEnabled ? "TCP / UDP" : tcpBlocked ? "TCP" : "UDP";
+                return new(tcpAllowed && !tcpBlocked, udpAllowed && !udpBlocked, isPublicOnly || selectedIsDirectEthernet,
+                    $"检测到 {conflict} 入站阻止规则，优先于放行规则。请检查当前网卡对应的 LanDesk 防火墙策略。");
+            }
             if (tcpAllowed)
             {
+                if (restricted && (!discoveryEnabled || udpAllowed))
+                    return new(true, udpAllowed, isPublicOnly || selectedIsDirectEthernet, "已配置入站规则，部分地址或端口受限，请核对对端 IP。");
                 var summary = !discoveryEnabled || udpAllowed
                     ? $"已为当前网络放行（TCP {port}{(discoveryEnabled ? $" / UDP {LanDiscovery.DiscoveryPort}" : "")}）"
                     : $"已放行 TCP {port}，自动发现 UDP {LanDiscovery.DiscoveryPort} 未放行";
@@ -151,6 +191,11 @@ internal static class FirewallHelper
                     if ((string)prior.Name != name) continue;
                     if (!string.Equals((string)prior.ApplicationName, exe, StringComparison.OrdinalIgnoreCase))
                         return 3;
+                    // Preserve an administrator's narrower peer scope on reconfiguration.
+                    if ((int)prior.Action != 1 || (int)prior.Direction != 1) return 3;
+                    rule.RemoteAddresses = prior.RemoteAddresses;
+                    rule.LocalAddresses = prior.LocalAddresses;
+                    rule.Profiles = prior.Profiles;
                     exists = true;
                 }
                 if (exists) rules.Remove(name);
@@ -175,10 +220,13 @@ internal static class FirewallHelper
             });
             if (proc is null) return (false, "无法启动防火墙配置。");
             await proc.WaitForExitAsync().ConfigureAwait(false);
-            var scopeText = includeDiscovery ? $"TCP {port} + UDP {LanDiscovery.DiscoveryPort}" : $"TCP {port}";
-            return proc.ExitCode == 0
-                ? (true, $"已为网卡「{interfaceAlias}」放行 LanDesk（{scopeText}，仅限本地子网）。")
-                : (false, $"防火墙配置失败（退出码 {proc.ExitCode}），请检查网卡或系统策略。");
+            if (proc.ExitCode == 0)
+            {
+                var status = await Task.Run(() => Inspect(interfaceAlias, port, includeDiscovery)).ConfigureAwait(false);
+                if (!status.TcpAllowed || (includeDiscovery && !status.DiscoveryAllowed)) return (false, status.Summary);
+                return (true, status.Summary);
+            }
+            return (false, $"防火墙配置失败（退出码 {proc.ExitCode}），请检查网卡或系统策略。");
         }
         catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 1223)
         {
