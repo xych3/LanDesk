@@ -25,6 +25,7 @@ internal static partial class TestSuiteProgram
         if (args is ["--storage", var volume]) return ProbeStorage(volume);
         if (args is ["--portable-profile", var mode]) return ProbePortable(mode);
         if (args is ["--clipboard-station"]) return ClipboardStation();
+        if (args is ["--liveness"]) return RunLiveness();
         if (args is ["--wired", var role, var local, var remote, var port])
             return WiredAsync(role, IPAddress.Parse(local), IPAddress.Parse(remote), int.Parse(port)).GetAwaiter().GetResult();
         var exit = 1;
@@ -59,6 +60,7 @@ internal static partial class TestSuiteProgram
         RunSync("Direct and fallback addresses, heartbeat RTT and firewall policy", LinkPolicy);
         RunSync("Negotiated TLS link upgrade and busy refusal", () => UpgradeHandshakeAsync().GetAwaiter().GetResult());
         if (args.Contains("--portable")) return failed == 0 ? 0 : 1;
+        RunLiveness();
         if (!args.Contains("--product"))
         {
             RunSync("T01 Mutual-TLS Long Text BlobTransfer (4.2 MiB + 64 MiB cap)", () => TestLongTextBlobTransferAsync().GetAwaiter().GetResult());
@@ -842,6 +844,7 @@ internal static partial class TestSuiteProgram
         public int ReleaseCount;
         public int ActivateCount;
         public Action<InputEvent>? OnInject;
+        public Task? InjectionBarrier;
         public int RenewCount;
         public int InjectCount;
         public ChannelReader<AgentPacket> Incoming => ch.Reader;
@@ -857,7 +860,7 @@ internal static partial class TestSuiteProgram
         {
             OnInject?.Invoke(input);
             Interlocked.Increment(ref InjectCount);
-            return ValueTask.CompletedTask;
+            return InjectionBarrier is { } barrier ? new ValueTask(barrier.WaitAsync(token)) : ValueTask.CompletedTask;
         }
     }
 

@@ -20,7 +20,7 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public ulong BeginEnter()
     {
-        if (CheckExpiry() != FocusPhase.Local)
+        if (Phase != FocusPhase.Local)
             throw new InvalidOperationException("Release the existing focus epoch before entering another.");
 
         epoch = checked(epoch + 1);
@@ -30,7 +30,7 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public bool TryPrepareTarget(ulong candidate)
     {
-        if (CheckExpiry() != FocusPhase.Local || candidate == 0)
+        if (Phase != FocusPhase.Local || candidate == 0)
             return false;
         epoch = candidate;
         Transition(FocusPhase.Armed);
@@ -39,7 +39,7 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public bool TryRenew(ulong candidate)
     {
-        if (CheckExpiry() != FocusPhase.RemoteActive || candidate != epoch)
+        if (!CanApplyInput(candidate))
             return false;
         leaseStart = timeProvider.GetTimestamp();
         return true;
@@ -47,7 +47,7 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public bool TryAcceptReady(ulong candidate)
     {
-        if (CheckExpiry() != FocusPhase.Entering || candidate != epoch)
+        if (Phase != FocusPhase.Entering || candidate != epoch || Expired)
             return false;
         Transition(FocusPhase.Armed);
         return true;
@@ -55,18 +55,18 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public bool TryActivate(ulong candidate)
     {
-        if (CheckExpiry() != FocusPhase.Armed || candidate != epoch)
+        if (Phase != FocusPhase.Armed || candidate != epoch || Expired)
             return false;
         Transition(FocusPhase.RemoteActive);
         return true;
     }
 
     public bool CanApplyInput(ulong candidate) =>
-        CheckExpiry() == FocusPhase.RemoteActive && candidate == epoch;
+        Phase == FocusPhase.RemoteActive && candidate == epoch && !Expired;
 
     public bool TryBeginRelease()
     {
-        if (CheckExpiry() is FocusPhase.Local or FocusPhase.Releasing)
+        if (Phase is FocusPhase.Local or FocusPhase.Releasing || Expired)
             return false;
         // Keep the original deadline. Releasing stops input immediately without extending its lease.
         Phase = FocusPhase.Releasing;
@@ -76,16 +76,16 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
     public bool TryRelease(ulong candidate)
     {
-        if (CheckExpiry() == FocusPhase.Local || candidate != epoch)
+        if (Phase == FocusPhase.Local || candidate != epoch || Expired)
             return false;
         ForceLocal();
         return true;
     }
 
-    public ulong BeginProbe()
+    public bool TryBeginProbe(out ulong nonceId)
     {
-        if (CheckExpiry() != FocusPhase.RemoteActive)
-            throw new InvalidOperationException("Probes renew only an active focus epoch.");
+        nonceId = 0;
+        if (!CanApplyInput(epoch)) return false;
 
         // Probe IDs cannot be predicted from previous replies. A new ping does not overwrite a recent ping.
         Span<byte> nonce = stackalloc byte[sizeof(ulong)];
@@ -99,12 +99,13 @@ public sealed class FocusSession(TimeProvider timeProvider)
 
         probes[nextProbeSlot] = (nextProbe, timeProvider.GetTimestamp());
         nextProbeSlot = (nextProbeSlot + 1) % probes.Length;
-        return nextProbe;
+        nonceId = nextProbe;
+        return true;
     }
 
     public bool TryAcceptProbeReply(ulong candidate, ulong probe)
     {
-        if (CheckExpiry() != FocusPhase.RemoteActive || candidate != epoch || probe == 0)
+        if (!CanApplyInput(candidate) || probe == 0)
             return false;
         for (var slot = 0; slot < probes.Length; slot++)
         {
@@ -119,12 +120,9 @@ public sealed class FocusSession(TimeProvider timeProvider)
         return false;
     }
 
-    public FocusPhase CheckExpiry()
-    {
-        if (Phase != FocusPhase.Local && timeProvider.GetElapsedTime(leaseStart) >= LeaseDuration)
-            ForceLocal();
-        return Phase;
-    }
+    // A late input or pong must not silently consume expiry. The control loop
+    // owns the transition so it can release both the router and native agent.
+    internal bool Expired => Phase != FocusPhase.Local && timeProvider.GetElapsedTime(leaseStart) >= LeaseDuration;
 
     public void ForceLocal()
     {

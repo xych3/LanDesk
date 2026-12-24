@@ -34,7 +34,8 @@ internal sealed class ControlSession(
     Action<string> writeMeasurement,
     FileTransferSession? transfers = null)
 {
-    private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan HeartbeatWarning = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(5);
 
     // Disk, shell clipboard APIs, hashing and data grants never run in the input event loop.
@@ -50,10 +51,13 @@ internal sealed class ControlSession(
         new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = false });
 
     private long remoteActivity = Stopwatch.GetTimestamp();
+    private long lastTick = Stopwatch.GetTimestamp();
+    private bool waitingForPeer;
     private long lastProbe;
     private readonly LinkSamples samples = new();
-    internal string? LinkQuality => samples.Summary;
-    internal bool CanMigrate => Ready.IsCompletedSuccessfully && !HasActiveFocus &&
+    internal bool WaitingForPeer => Volatile.Read(ref waitingForPeer);
+    internal string? LinkQuality => WaitingForPeer ? "等待对端响应" : samples.Summary;
+    internal bool CanMigrate => Ready.IsCompletedSuccessfully && !WaitingForPeer && !HasActiveFocus &&
         transfers?.BusyForMigration != true && Stopwatch.GetElapsedTime(Volatile.Read(ref lastBusy)) >= TimeSpan.FromSeconds(3);
     private long lastBusy = Stopwatch.GetTimestamp();
     private long handoffStarted;
@@ -181,6 +185,9 @@ internal sealed class ControlSession(
                     WakeTransfers();
                     continue;
                 }
+                // Timestamp receipt, not dispatch. A delayed tick may already
+                // have a fresh heartbeat behind it in the control queue.
+                Volatile.Write(ref remoteActivity, Stopwatch.GetTimestamp());
                 if (!incoming.Writer.TryWrite(new Work(WorkKind.RemoteFrame, Remote: frame)))
                     await incoming.Writer.WriteAsync(new Work(WorkKind.RemoteFrame, Remote: frame), stop.Token).ConfigureAwait(false);
             }
@@ -196,6 +203,14 @@ internal sealed class ControlSession(
         {
             await foreach (var work in incoming.Reader.ReadAllAsync(stop.Token).ConfigureAwait(false))
             {
+                if (focus.Expired)
+                {
+                    var previous = focus.Phase;
+                    await ForceReleaseCurrentFocusAsync(stop.Token).ConfigureAwait(false);
+                    Report(previous is FocusPhase.Entering or FocusPhase.Armed
+                        ? "穿屏交接超时，控制已留在本机。"
+                        : "焦点租期到期，已释放本机代理。");
+                }
                 await FlushPendingTopologyAsync(stop.Token).ConfigureAwait(false);
                 switch (work.Kind)
                 {
@@ -205,7 +220,6 @@ internal sealed class ControlSession(
                         await TickAsync(stop.Token).ConfigureAwait(false);
                         break;
                     case WorkKind.RemoteFrame when work.Remote is { } frame:
-                        remoteActivity = Stopwatch.GetTimestamp();
                         await OnRemoteAsync(frame, stop.Token).ConfigureAwait(false);
                         break;
                     case WorkKind.LocalEdge:
@@ -269,7 +283,7 @@ internal sealed class ControlSession(
 
     private async ValueTask BeginOutgoingCrossingAsync(EdgeDirection exitDir, int pos, long captured, CancellationToken token)
     {
-        if (focus.CheckExpiry() != FocusPhase.Local || !router.TryClaimControlOut(peerPin, exitDir, pos))
+        if (focus.Phase != FocusPhase.Local || WaitingForHeartbeat() || !router.TryClaimControlOut(peerPin, exitDir, pos))
         {
             await TryFocusCommandAsync(AgentOp.Release, -1, token).ConfigureAwait(false);
             return;
@@ -322,29 +336,27 @@ internal sealed class ControlSession(
         finally { await stop.CancelAsync().ConfigureAwait(false); }
     }
 
+    private bool WaitingForHeartbeat() => Stopwatch.GetElapsedTime(Volatile.Read(ref remoteActivity)) >= HeartbeatWarning;
+
     private async ValueTask TickAsync(CancellationToken token)
     {
-        if (Stopwatch.GetElapsedTime(remoteActivity) >= HeartbeatTimeout)
+        var now = Stopwatch.GetTimestamp();
+        var gap = Stopwatch.GetElapsedTime(lastTick, now);
+        lastTick = now;
+        var silence = Stopwatch.GetElapsedTime(Volatile.Read(ref remoteActivity), now);
+        if (gap.TotalMilliseconds >= 500)
+            Report($"本机控制循环间隔 {gap.TotalMilliseconds:F0} ms，接收间隔 {Math.Max(0, silence.TotalMilliseconds):F0} ms。");
+        // The native and managed 1.8 s input leases stay independent of TLS.
+        // Keep probing during a short scheduling stall, never replay focus.
+        if (silence >= HeartbeatTimeout)
         {
-            Report("控制通道 3 秒无响应。");
-            throw new IOException("控制通道心跳超时（3 秒无响应）。");
+            Report("控制通道连续 6 秒无响应，重新连接。");
+            throw new IOException("控制通道心跳超时。");
         }
-
-        var previous = focus.Phase;
-        var expiredEpoch = focus.Epoch;
-        if (focus.CheckExpiry() == FocusPhase.Local && previous != FocusPhase.Local)
+        if (waitingForPeer != (silence >= HeartbeatWarning))
         {
-            isControllerOfCurrentFocus = false;
-            router.ReleaseControl(peerPin);
-            await TryFocusCommandAsync(AgentOp.Release, -1, token).ConfigureAwait(false);
-            if (expiredEpoch != 0)
-            {
-                try { await SendAsync(ControlMessage.FocusRelease, FocusBody(expiredEpoch, -1, EdgeDirection.Left, 0), token).ConfigureAwait(false); }
-                catch { }
-            }
-            Report(previous is FocusPhase.Entering or FocusPhase.Armed
-                ? "穿屏交接超时，控制已留在本机。"
-                : "焦点租期到期，已释放本机代理。");
+            Volatile.Write(ref waitingForPeer, silence >= HeartbeatWarning);
+            Report(waitingForPeer ? "控制通道 3 秒无响应，继续探测。" : "控制通道已恢复响应。");
         }
 
         // BOTH controller and target probe symmetrically while RemoteActive so neither side's FocusSession lease can expire mid-use!
@@ -354,7 +366,8 @@ internal sealed class ControlSession(
         if (Stopwatch.GetElapsedTime(lastProbe) >= interval)
         {
             var probeEpoch = active ? focus.Epoch : 0UL;
-            var probeNonce = active ? focus.BeginProbe() : (ulong)Stopwatch.GetTimestamp();
+            var probeNonce = (ulong)Stopwatch.GetTimestamp();
+            if (active && !focus.TryBeginProbe(out probeNonce)) return;
             samples.Track(probeEpoch, probeNonce, Stopwatch.GetTimestamp());
             await SendAsync(ControlMessage.Ping, Words(probeEpoch, probeNonce), token).ConfigureAwait(false);
             lastProbe = Stopwatch.GetTimestamp();
@@ -492,7 +505,7 @@ internal sealed class ControlSession(
                         .ConfigureAwait(false);
                 break;
             case ControlMessage.FocusEnter:
-                if (position >= 0 && router.TryClaimControlIn(peerPin))
+                if (position >= 0 && focus.Phase == FocusPhase.Local && router.TryClaimControlIn(peerPin))
                 {
                     isControllerOfCurrentFocus = false;
                     if (focus.TryPrepareTarget(epoch) && await TryFocusCommandAsync(AgentOp.Prepare, 0, token).ConfigureAwait(false))

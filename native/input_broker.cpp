@@ -260,5 +260,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     ULONG actual_pid = 0;
     if (!pipe.valid() || !GetNamedPipeServerProcessId(pipe.value, &actual_pid) ||
         actual_pid != parent_id || WaitForSingleObject(parent.value, 0) != WAIT_TIMEOUT) return 5;
+    // A background launcher can pass BelowNormal to its children. Keep the
+    // broker responsive without putting the hook thread in the High class.
+    const auto priority = GetPriorityClass(GetCurrentProcess());
+    if (priority == BELOW_NORMAL_PRIORITY_CLASS || priority == IDLE_PRIORITY_CLASS)
+        SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     return run_session(pipe.value, initial_mask, standard_mode);
 }

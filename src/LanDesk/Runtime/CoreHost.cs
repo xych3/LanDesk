@@ -30,6 +30,7 @@ internal sealed class CoreHost(CoreCommand start)
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var cmd = await CoreProtocol.ReadAsync<CoreCommand>(pipe, deadline.Token);
         if (cmd is not { Op: CoreOp.Start, Prefs: not null }) return;
+        PreferInteractiveScheduling();
         PortableData.Prepare(cmd.UserProfile, cmd.AlternateInbox);
         var host = new CoreHost(cmd);
         var session = host.ServeAsync(pipe, stop);
@@ -40,6 +41,19 @@ internal sealed class CoreHost(CoreCommand start)
         }
         try { await session.WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false); }
         finally { await stop.CancelAsync().ConfigureAwait(false); }
+    }
+
+    // Only the verified core opts in. Do not boost the UI, change the power
+    // plan or prevent sleep. A restricted job may deny priority changes.
+    internal static void PreferInteractiveScheduling()
+    {
+        using var self = Process.GetCurrentProcess();
+        try
+        {
+            if (self.PriorityClass is ProcessPriorityClass.Idle or ProcessPriorityClass.BelowNormal or ProcessPriorityClass.Normal)
+                self.PriorityClass = ProcessPriorityClass.AboveNormal;
+        }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     private async Task ServeAsync(Stream pipe, CancellationTokenSource stop)
