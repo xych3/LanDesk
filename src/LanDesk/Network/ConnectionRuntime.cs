@@ -290,7 +290,7 @@ internal static class ConnectionRuntime
         Action<ConnectionState> report, CancellationToken token)
     {
         using var identity = new Identity();
-        report(new(ConnectionPhase.Authorizing, request.PermissionMode is "uac" or "strict"
+        report(new(ConnectionPhase.Authorizing, request.PermissionMode == "uac"
             ? "正在申请管理员输入授权，请在本机确认 UAC…"
             : "正在初始化本机输入代理…"));
 
@@ -371,8 +371,15 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         internal required Action<ConnectionState> Report;
         internal required TaskCompletionSource<(string Pin, string Name)> Completion;
         internal required CancellationTokenSource Cancel;
+        internal required CancellationToken Token;
+        internal void Stop()
+        {
+            try { Cancel.Cancel(); }
+            catch (ObjectDisposedException) { } // Completion may have already retired this window.
+        }
         internal readonly object Gate = new();
         internal int Attempts;
+        internal int FailedAttempts;
     }
 
     private readonly Identity identity;
@@ -482,7 +489,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             NetworkChange.NetworkAddressChanged -= OnNetChange;
             SystemEvents.PowerModeChanged -= OnPowerChange;
             var pw = Interlocked.Exchange(ref pairingWindow, null);
-            pw?.Cancel.Cancel();
+            pw?.Stop();
             foreach (var p in peers.Values)
             {
                 try { p.Cancel?.Cancel(); } catch { }
@@ -622,16 +629,20 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             ExpiresTick = expires,
             Report = pairReport,
             Completion = new(TaskCreationOptions.RunContinuationsAsynchronously),
-            Cancel = cts
+            Cancel = cts,
+            Token = cts.Token
         };
         var previous = Interlocked.Exchange(ref pairingWindow, win);
-        previous?.Cancel.Cancel();
+        previous?.Stop();
 
         pairReport(new(ConnectionPhase.Pairing, "请在新设备上输入下方 8 位配对码（有效期 5 分钟）。",
             Code: code, PairingAttemptsLeft: 3, PairingExpiresTick: expires));
         try
         {
-            using var reg = cts.Token.Register(() => win.Completion.TrySetCanceled(cts.Token));
+            using var reg = win.Token.Register(() =>
+            {
+                lock (win.Gate) win.Completion.TrySetCanceled(win.Token);
+            });
             var result = await win.Completion.Task.ConfigureAwait(false);
             ReloadTrustedPeers();
             return result;
@@ -645,6 +656,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         finally
         {
             Interlocked.CompareExchange(ref pairingWindow, null, win);
+            win.Stop();
             cts.Dispose();
         }
     }
@@ -660,6 +672,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         using var secured = await PinnedTls.ConnectAsync(tcp.GetStream(), identity.Certificate, candidate, token).ConfigureAwait(false);
         var hello = await HelloAsync(secured, options.Desktop.EffectiveDisplayName, CurrentTopology, token).ConfigureAwait(false);
 
+        token.ThrowIfCancellationRequested();
         identity.SavePeer(candidate);
         var pinHex = Convert.ToHexString(candidate);
         live.RaisePeerNameLearned(pinHex, hello.RemoteName);
@@ -673,20 +686,19 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
 
     private async Task<BoundedListener.AdmittedConnection?> AdmitIncomingAsync(TcpClient accepted, CancellationToken token)
     {
-        ConnectionRuntime.ConfigureKeepAlive(accepted);
-        var stream = accepted.GetStream();
-
-        // Peek first byte cleanly? No: TLS ClientHello always starts with 0x16 (22), whereas SPAKE2+ pairing starts with our length-prefixed frame!
-        // Even cleaner: peek 1 byte on the socket with SocketFlags.Peek so pairing AND TLS coexist on the exact same TCP port seamlessly!
+        NetworkStream stream;
+        // Peek 1 byte with SocketFlags.Peek so SPAKE2+ pairing and TLS coexist on the same TCP port.
         var peekBuf = new byte[1];
         try
         {
+            ConnectionRuntime.ConfigureKeepAlive(accepted);
+            stream = accepted.GetStream();
             using var peekCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             peekCts.CancelAfter(TimeSpan.FromSeconds(5));
             var n = await accepted.Client.ReceiveAsync(peekBuf, SocketFlags.Peek, peekCts.Token).ConfigureAwait(false);
             if (n == 0) return null;
         }
-        catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error))
+        catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error) || error is ObjectDisposedException or InvalidOperationException)
         {
             return null;
         }
@@ -717,8 +729,10 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                 return new BoundedListener.AdmittedConnection(secured, runData);
             }
 
-            var remoteEp = (IPEndPoint)accepted.Client.RemoteEndPoint!;
-            var localIp = ((IPEndPoint)accepted.Client.LocalEndPoint!).Address;
+            if (accepted.Client.RemoteEndPoint is not IPEndPoint remoteEp ||
+                accepted.Client.LocalEndPoint is not IPEndPoint localEp)
+                throw new IOException("无法获取入站连接端点。");
+            var localIp = localEp.Address;
             var upgrade = secured.NegotiatedApplicationProtocol == PinnedTls.UpgradeProtocol;
             var previousControl = upgrade ? peers.GetValueOrDefault(peerHex)?.Control : null;
             if (upgrade && (!options.Desktop.EnableLanDiscovery || !ConnectionRuntime.IsApipa(remoteEp.Address) ||
@@ -732,7 +746,7 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             return new BoundedListener.AdmittedConnection(secured, lifetime =>
                 RunPeerSessionAsync(peerBytes, peerHex, hello, remoteEp, isInbound: true, lifetime, localIp));
         }
-        catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error))
+        catch (Exception error) when (ConnectionRuntime.IsConnectionFailure(error) || error is ObjectDisposedException or InvalidOperationException)
         {
             secured?.Dispose();
             return null;
@@ -746,14 +760,14 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
         {
             lock (win.Gate)
             {
-                if (win.Attempts >= 3 || win.Completion.Task.IsCompleted || win.Cancel.IsCancellationRequested) return false;
+                if (win.Attempts >= 3 || win.Completion.Task.IsCompleted || win.Token.IsCancellationRequested || pairingWindow != win) return false;
                 win.Attempts++;
                 win.Report(new(ConnectionPhase.Pairing, "正在验证对端配对码…",
                     Code: win.Code, PairingAttemptsLeft: 3 - win.Attempts, PairingExpiresTick: win.ExpiresTick));
                 return spent = true;
             }
         }
-        using var scope = CancellationTokenSource.CreateLinkedTokenSource(token, win.Cancel.Token);
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(token, win.Token);
         try
         {
             var candidate = await Pairing.ExchangeAsync(accepted.GetStream(), true, identity.Fingerprint, win.Code,
@@ -761,11 +775,18 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
             using var secured = await PinnedTls.AcceptAsync(accepted.GetStream(), identity.Certificate, candidate, scope.Token).ConfigureAwait(false);
             var hello = await HelloAsync(secured, options.Desktop.EffectiveDisplayName, CurrentTopology, scope.Token).ConfigureAwait(false);
             var pinHex = Convert.ToHexString(candidate);
-            var remoteIp = ((IPEndPoint)accepted.Client.RemoteEndPoint!).Address;
+            if (accepted.Client.RemoteEndPoint is not IPEndPoint remoteEp)
+                throw new IOException("无法获取配对对端地址。");
+            var remoteIp = remoteEp.Address;
             lock (win.Gate)
             {
-                if (win.Completion.Task.IsCompleted) return;
-                identity.SavePeer(candidate);
+                if (scope.IsCancellationRequested || win.Completion.Task.IsCompleted || pairingWindow != win) return;
+                try { identity.SavePeer(candidate); }
+                catch (Exception e) when (e is UnauthorizedAccessException or InvalidOperationException or IOException)
+                {
+                    win.Completion.TrySetException(e);
+                    return;
+                }
                 live.RaisePeerNameLearned(pinHex, hello.RemoteName);
                 live.RaisePeerEndpointLearned(pinHex, $"{remoteIp}:{hello.ListenPort}");
                 win.Completion.TrySetResult((pinHex, hello.RemoteName));
@@ -779,8 +800,15 @@ internal sealed class MeshCoordinator : IMeshFocusCallbacks, IAsyncDisposable
                 var left = Math.Max(0, 3 - win.Attempts);
                 win.Report(new(ConnectionPhase.Pairing, $"配对验证未通过（剩余 {left} 次机会），请核对 8 位码。",
                     Code: win.Code, PairingAttemptsLeft: left, PairingExpiresTick: win.ExpiresTick));
-                if (left == 0) win.Cancel.Cancel();
+                // A valid third attempt might still be negotiating when another fails.
+                if (Interlocked.Increment(ref win.FailedAttempts) == 3) win.Stop();
             }
+        }
+        catch (Exception error) when (error is InvalidOperationException or UnauthorizedAccessException && !token.IsCancellationRequested)
+        {
+            win.Report(new(ConnectionPhase.Failed, error.Message,
+                Code: win.Code, PairingAttemptsLeft: Math.Max(0, 3 - win.Attempts), PairingExpiresTick: win.ExpiresTick));
+            win.Completion.TrySetException(error);
         }
     }
 

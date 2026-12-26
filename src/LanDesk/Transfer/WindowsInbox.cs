@@ -9,6 +9,7 @@ namespace LanDesk;
 
 internal sealed class WindowsInbox : IDisposable
 {
+    private const uint DirectoryAccess = 0x001000A3;
     private const uint OpenReparsePoint = 0x00200000;
     private const uint ReparsePoint = 0x400;
     private const int CandidateLimit = 256;
@@ -26,7 +27,7 @@ internal sealed class WindowsInbox : IDisposable
         Path = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
         if (Path.Length < 3 || !char.IsAsciiLetter(Path[0]) || Path[1] != ':' || Path[2] != '\\')
             throw new IOException("接收目录须位于本地 NTFS 卷。");
-        directory = CreateFileW(Path, 0x001000A3, 3, IntPtr.Zero, 3, 0x02000000 | OpenReparsePoint, IntPtr.Zero);
+        directory = CreateFileW(LongPath(Path), DirectoryAccess, 3, IntPtr.Zero, 3, 0x02000000 | OpenReparsePoint, IntPtr.Zero);
         try
         {
             if (directory.IsInvalid) throw Win32Failure("无法打开接收目录");
@@ -145,7 +146,7 @@ internal sealed class WindowsInbox : IDisposable
     {
         var count = 0;
         var expiry = DateTime.UtcNow.Subtract(Retention).ToFileTimeUtc();
-        foreach (var entry in new DirectoryInfo(Path).EnumerateFileSystemInfos(prefix + "*" + extension))
+        foreach (var entry in new DirectoryInfo(LongPath(Path)).EnumerateFileSystemInfos(prefix + "*" + extension))
         {
             var name = entry.Name;
             if (name.Length != prefix.Length + 64 + extension.Length ||
@@ -207,27 +208,92 @@ internal sealed class WindowsInbox : IDisposable
                 return candidate;
             }
         }
-        batchRootMap[rootName] = rootName;
-        return rootName;
+        throw new IOException("同名目录过多，无法为本批次分配独立目录。");
     }
 
     internal string EnsureDirectory(string relativePath, Dictionary<string, string>? batchRootMap = null)
     {
-        var segments = relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0) throw new InvalidDataException("目录路径为空。");
+        var segments = relativePath.Split('/');
+        if (segments.Length > 32 || segments.Any(s => !IsComponent(s)))
+            throw new InvalidDataException("目录路径包含非法片段。");
         if (batchRootMap is not null)
             segments[0] = ResolveRootFolder(segments[0], batchRootMap);
-        var current = Path;
-        foreach (var seg in segments)
+        using var created = OpenDirectoryHandle(segments);
+        return System.IO.Path.Combine([Path, .. segments]);
+    }
+
+    private static bool IsComponent(string name) =>
+        !string.IsNullOrWhiteSpace(name) && name.Length <= 255 &&
+        !name.EndsWith('.') && !name.EndsWith(' ') && name.IndexOfAny(['/', '\\', ':', '\0']) < 0;
+
+    // Keep every ancestor open without delete sharing through the final rename.
+    private sealed class DirectoryChain : IDisposable
+    {
+        internal readonly List<SafeFileHandle> Handles = [];
+        internal SafeFileHandle Leaf => Handles[^1];
+        public void Dispose()
         {
-            current = System.IO.Path.Combine(current, seg);
-            if (!Directory.Exists(current))
-                Directory.CreateDirectory(current);
-            var info = new DirectoryInfo(current);
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("目标路径包含不支持的重解析点。");
+            for (var i = Handles.Count - 1; i >= 0; --i) Handles[i].Dispose();
         }
-        return current;
+    }
+
+    private DirectoryChain OpenDirectoryHandle(string[] segments)
+    {
+        var chain = new DirectoryChain();
+        try
+        {
+            var current = directory;
+            foreach (var seg in segments)
+            {
+                if (!IsComponent(seg))
+                    throw new InvalidDataException("目录路径包含非法片段。");
+                current = OpenOrCreateSubDirectory(current, seg);
+                chain.Handles.Add(current);
+            }
+            return chain;
+        }
+        catch
+        {
+            chain.Dispose();
+            throw;
+        }
+    }
+
+    private static SafeFileHandle OpenOrCreateSubDirectory(SafeFileHandle parent, string name)
+    {
+        var text = Marshal.StringToHGlobalUni(name);
+        var unicode = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+        var added = false;
+        try
+        {
+            parent.DangerousAddRef(ref added);
+            var bytes = checked((ushort)(name.Length * sizeof(char)));
+            Marshal.StructureToPtr(new UnicodeString { Length = bytes, Capacity = checked((ushort)(bytes + 2)), Buffer = text }, unicode, false);
+            var attrs = new ObjectAttributes
+            {
+                Length = Marshal.SizeOf<ObjectAttributes>(), Root = parent.DangerousGetHandle(),
+                Name = unicode, Attributes = 0x40
+            };
+            var status = NtCreateFile(out var child, DirectoryAccess, ref attrs, out _, IntPtr.Zero,
+                0x10, 3, 3, OpenReparsePoint | 0x01 | 0x20, IntPtr.Zero, 0);
+            if (status < 0)
+            {
+                child?.Dispose();
+                throw new IOException("无法打开或创建目标子目录。", new Win32Exception((int)RtlNtStatusToDosError(status)));
+            }
+            if (!GetFileInformationByHandle(child, out var info) || (info.Attributes & (ReparsePoint | 0x10)) != 0x10)
+            {
+                child.Dispose();
+                throw new IOException("目标路径包含不支持的重解析点。");
+            }
+            return child;
+        }
+        finally
+        {
+            if (added) parent.DangerousRelease();
+            Marshal.FreeHGlobal(unicode);
+            Marshal.FreeHGlobal(text);
+        }
     }
 
     internal string Commit(FileStream partial, FileOffer offer, byte[] peer, Dictionary<string, string>? batchRootMap = null)
@@ -245,27 +311,33 @@ internal sealed class WindowsInbox : IDisposable
             zone.Flush(flushToDisk: true);
         }
 
-        // Nested relative path inside a copied folder (e.g. "MyFolder/Sub/doc.txt")
+        // Nested relative path inside a copied folder (e.g. "MyFolder/Sub/doc.txt").
+        // Resolve a single leaf relative to the verified directory, including on long paths.
         if (offer.Name.Contains('/'))
         {
             var segments = offer.Name.Split('/');
             var rootMapped = batchRootMap is not null ? ResolveRootFolder(segments[0], batchRootMap) : segments[0];
             segments[0] = rootMapped;
-            var parentRel = string.Join('/', segments[..^1]);
-            var parentFull = EnsureDirectory(parentRel);
-            using var parentHandle = CreateFileW(parentFull, 0x001000A3, 7, IntPtr.Zero, 3, 0x02000000 | OpenReparsePoint, IntPtr.Zero);
-            if (parentHandle.IsInvalid) throw Win32Failure("无法打开目标子目录句柄。");
-            if (!GetFileInformationByHandle(parentHandle, out var parentInfo) || (parentInfo.Attributes & (ReparsePoint | 0x10)) != 0x10)
-                throw new IOException("目标子目录属性异常（拒绝符号链接）。");
+            var parentSegments = segments[..^1];
+            var parentFull = System.IO.Path.Combine([Path, .. parentSegments]);
+            using var parents = OpenDirectoryHandle(parentSegments);
+            var parentHandle = parents.Leaf;
+            var actualParent = new StringBuilder(32768);
+            var actualLen = GetFinalPathNameByHandleW(parentHandle, actualParent, (uint)actualParent.Capacity, 0);
+            if (actualLen == 0 || actualLen >= actualParent.Capacity ||
+                !string.Equals(actualParent.ToString(), LongPath(parentFull), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("目标子目录解析结果与收件目录不符。");
             var fileName = segments[^1];
             for (var idx = 0; idx < CandidateLimit; idx++)
             {
                 var candName = CandidateName(fileName, idx);
                 var candFull = System.IO.Path.Combine(parentFull, candName);
-                if (File.Exists(candFull) || Directory.Exists(candFull)) continue;
-                if (RenameFull(partial.SafeFileHandle, candFull, out var winErr))
-                    return string.Join('\\', segments[..^1]) + "\\" + candName;
-                if (winErr is not (80 or 183))
+                if (IsOccupiedPath(candFull)) continue;
+                var status = Rename(partial.SafeFileHandle, candName, parentHandle);
+                if (status >= 0)
+                    return string.Join('\\', parentSegments) + "\\" + candName;
+                var winErr = (int)RtlNtStatusToDosError(status);
+                if (winErr is not (80 or 183) && !(winErr is 5 or 32 && IsOccupiedPath(candFull)))
                     throw new IOException("无法排他提交文件夹内的文件，暂存文件已保留。", new Win32Exception(winErr));
             }
             throw new IOException("目标子目录中同名文件过多。");
@@ -317,12 +389,18 @@ internal sealed class WindowsInbox : IDisposable
         return CommitIntent.Read(file);
     }
 
-    private bool IsOccupied(string name)
+    private bool IsOccupied(string name) => IsOccupiedPath(System.IO.Path.Combine(Path, name));
+
+    private static bool IsOccupiedPath(string fullPath)
     {
-        try { return File.GetAttributes(System.IO.Path.Combine(Path, name)) != 0; }
+        try { return File.GetAttributes(LongPath(fullPath)) != 0; }
         catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
         catch (UnauthorizedAccessException) { return true; }
     }
+
+    private static string LongPath(string fullPath) =>
+        fullPath.StartsWith(@"\\?\", StringComparison.Ordinal) ? fullPath : @"\\?\" + fullPath;
 
     private static string CandidateName(string original, int index) => index == 0 ? original :
         System.IO.Path.GetFileNameWithoutExtension(original) + $" ({index})" + System.IO.Path.GetExtension(original);
@@ -364,31 +442,26 @@ internal sealed class WindowsInbox : IDisposable
         }
     }
 
-    private static int Rename(SafeFileHandle source, string candidate)
+    private static int Rename(SafeFileHandle source, string targetName, SafeFileHandle? parent = null)
     {
-        var name = Encoding.Unicode.GetBytes(candidate);
-        var buffer = new byte[22 + name.Length];
-        // The source was opened relative to the held directory and cannot be moved while open.
-        // A native same-directory rename uses a null RootDirectory and a single-component name.
-        BitConverter.GetBytes(name.Length).CopyTo(buffer, 16);
-        name.CopyTo(buffer, 20);
-        return NtSetInformationFile(source, out _, buffer, (uint)buffer.Length, 10);
-    }
-
-    private static bool RenameFull(SafeFileHandle source, string fullDestinationPath, out int win32Error)
-    {
-        var name = Encoding.Unicode.GetBytes(fullDestinationPath);
-        var buffer = new byte[22 + name.Length];
-        // FILE_RENAME_INFO (x64): ReplaceIfExists=0, RootDirectory=0, FileNameLength(DWORD), FileName(WCHAR[])
-        BitConverter.GetBytes(name.Length).CopyTo(buffer, 16);
-        name.CopyTo(buffer, 20);
-        if (SetFileInformationByHandle(source, 3, buffer, (uint)buffer.Length))
+        if (!IsComponent(targetName)) throw new InvalidDataException("无效的目标文件名。");
+        var name = Encoding.Unicode.GetBytes(targetName);
+        var lengthOffset = 2 * IntPtr.Size;
+        var buffer = new byte[lengthOffset + sizeof(int) + name.Length + sizeof(char)];
+        BitConverter.GetBytes(name.Length).CopyTo(buffer, lengthOffset);
+        name.CopyTo(buffer, lengthOffset + sizeof(int));
+        var held = false;
+        try
         {
-            win32Error = 0;
-            return true;
+            if (parent is not null)
+            {
+                parent.DangerousAddRef(ref held);
+                var handle = parent.DangerousGetHandle();
+                MemoryMarshal.Write(buffer.AsSpan(IntPtr.Size), in handle);
+            }
+            return NtSetInformationFile(source, out _, buffer, (uint)buffer.Length, 10);
         }
-        win32Error = Marshal.GetLastWin32Error();
-        return false;
+        finally { if (held) parent!.DangerousRelease(); }
     }
 
     public void Dispose() => directory.Dispose();
@@ -421,8 +494,6 @@ internal sealed class WindowsInbox : IDisposable
     private static extern uint RtlNtStatusToDosError(int status);
     [DllImport("ntdll.dll")]
     private static extern int NtSetInformationFile(SafeFileHandle handle, out IoStatus io, byte[] value, uint length, int kind);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int fileInformationClass, byte[] fileInformation, uint bufferSize);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]

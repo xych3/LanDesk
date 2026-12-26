@@ -55,12 +55,18 @@ internal static partial class TestSuiteProgram
             RunSync("Window, navigation, history and notification behaviour", () => TestDesktop(repoRoot));
             return failed == 0 ? 0 : 1;
         }
+        if (args.Contains("--resilience"))
+        {
+            RunResilience();
+            return failed == 0 ? 0 : 1;
+        }
         RunSync("Portable data, identity and history after moving the folder", PortableWorkflow);
         RunSync("Detached Windows firewall rules match one application and adapter", DetachedFirewallRules);
         RunSync("Direct and fallback addresses, heartbeat RTT and firewall policy", LinkPolicy);
         RunSync("Negotiated TLS link upgrade and busy refusal", () => UpgradeHandshakeAsync().GetAwaiter().GetResult());
         if (args.Contains("--portable")) return failed == 0 ? 0 : 1;
         RunLiveness();
+        RunResilience();
         if (!args.Contains("--product"))
         {
             RunSync("T01 Mutual-TLS Long Text BlobTransfer (4.2 MiB + 64 MiB cap)", () => TestLongTextBlobTransferAsync().GetAwaiter().GetResult());

@@ -6,7 +6,7 @@
 
 **轻量级 Windows 局域网多设备协同工具，支持跨设备键鼠共享、剪贴板同步与大文件传输**
 
-[![LanDesk 1.1.1](https://img.shields.io/badge/LanDesk-1.1.1-3578D4?style=flat-square)](../../releases/latest)
+[![LanDesk 1.1.2](https://img.shields.io/badge/LanDesk-1.1.2-3578D4?style=flat-square)](../../releases/latest)
 ![Windows 10 22H2 与 Windows 11](https://img.shields.io/badge/Windows-10%20%7C%2011-3578D4?style=flat-square)
 ![x64](https://img.shields.io/badge/arch-x64-128477?style=flat-square)
 [![MIT License](https://img.shields.io/badge/License-MIT-566579?style=flat-square)](LICENSE)
@@ -294,6 +294,8 @@ LanDesk 优先使用程序旁的 `Data`。如果程序位于 FAT32、exFAT 或�
 设备私钥由当前 Windows 账户保管。登录启动项和经授权创建的防火墙规则也由 Windows 管理，不随程序目录复制到其他设备。
 
 ### 更新与迁移
+
+**1.1.2** 修复了网络波动后设备发现和新连接可能中断的问题，改进了配对码刷新及取消操作，并修复了深层文件夹接收时的长路径问题。已有配对和屏幕排布可继续使用。
 
 **1.1.1** 提高了通信核心的后台调度优先级。对端短暂停顿时，键鼠控制会先回到本机，连接仍会继续探测。响应恢复后可重新穿屏。建议两端同时更新，原有配对和屏幕排布可继续使用。
 

@@ -12,7 +12,9 @@ internal sealed class CoreHost(CoreCommand start)
     private readonly TransferOptions options = new(start.Prefs!) { Paused = start.Flag == true };
     private volatile ConnectionState state = new(ConnectionPhase.Authorizing, "正在启动输入代理…");
     private CoreAlert? alert;
+    private sealed record PairToken(Guid Id);
     private volatile PairUpdate? pair;
+    private volatile PairToken? activePair;
     private CancellationTokenSource? pairing;
     private Task? pairingTask;
     private FileReceipt? receipt;
@@ -173,17 +175,42 @@ internal sealed class CoreHost(CoreCommand start)
             case CoreOp.ClearClipboard: options.ClipboardHistory.ClearUnpinned(); return true;
             case CoreOp.ClearTransfers: options.History.Clear(); return true;
             case CoreOp.Pair:
-                if (pairingTask is { IsCompleted: false }) return false;
+                if (pairingTask is { IsCompleted: false })
+                {
+                    if (pairing is not { IsCancellationRequested: true }) return false;
+                    await CancelPairingAsync(token).ConfigureAwait(false);
+                    if (pairingTask is { IsCompleted: false }) return false;
+                }
                 pairing?.Dispose();
                 pairing = CancellationTokenSource.CreateLinkedTokenSource(token);
+                activePair = new PairToken(c.Id);
                 pair = new(c.Id, null);
                 pairingTask = PairAsync(c, pairing.Token);
                 return true;
-            case CoreOp.EndPair when pair?.Id == c.Id:
-                pairing?.Cancel();
+            case CoreOp.EndPair when activePair?.Id == c.Id || pair?.Id == c.Id:
+                activePair = null;
                 pair = null;
+                await CancelPairingAsync(token).ConfigureAwait(false);
                 return true;
             default: return false;
+        }
+    }
+
+    private async Task CancelPairingAsync(CancellationToken token)
+    {
+        if (pairing is { } cts)
+            await cts.CancelAsync().ConfigureAwait(false);
+        if (pairingTask is { } active)
+        {
+            try { await active.WaitAsync(TimeSpan.FromSeconds(3), token).ConfigureAwait(false); }
+            catch (TimeoutException) { }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        }
+        if (pairingTask is null || pairingTask.IsCompleted)
+        {
+            pairing?.Dispose();
+            pairing = null;
+            pairingTask = null;
         }
     }
 
@@ -191,18 +218,18 @@ internal sealed class CoreHost(CoreCommand start)
     {
         void Update(ConnectionState status)
         {
-            if (!token.IsCancellationRequested) pair = new(command.Id, status);
+            if (!token.IsCancellationRequested && activePair?.Id == command.Id) pair = new(command.Id, status);
         }
         try
         {
             var result = command.Address is null
                 ? await live.StartPairingOfferAsync(Update, token).ConfigureAwait(false)
                 : await live.JoinPairingAsync(IPAddress.Parse(command.Address), command.Port, command.Code!, Update, token).ConfigureAwait(false);
-            if (!token.IsCancellationRequested) pair = new(command.Id, null, true, result.Pin, result.Name);
+            if (!token.IsCancellationRequested && activePair?.Id == command.Id) pair = new(command.Id, null, true, result.Pin, result.Name);
         }
         catch (Exception error)
         {
-            if (!token.IsCancellationRequested) pair = new(command.Id, null, true, Error: error.Message);
+            if (!token.IsCancellationRequested && activePair?.Id == command.Id) pair = new(command.Id, null, true, Error: error.Message);
         }
     }
 }

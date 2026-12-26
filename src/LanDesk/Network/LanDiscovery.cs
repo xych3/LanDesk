@@ -17,6 +17,7 @@ internal sealed record DiscoveredHost(IPAddress Address, int Port, string Name, 
 internal static class LanDiscovery
 {
     internal const int DiscoveryPort = 44822;
+    private const int SioUdpConnReset = -1744830452; // IOC_IN | IOC_VENDOR | 12 (0x9800000C)
     private const uint Magic = 0x4C444433; // LDD3
     private const byte KindPairQuery = 1;
     private const byte KindPairReply = 2;
@@ -26,12 +27,26 @@ internal static class LanDiscovery
     internal const int PeerQueryLength = 53;  // Magic(4) + Kind(1) + Nonce(16) + FilterTag(32)
     internal const int PeerReplyLength = 59;  // Magic(4) + Kind(1) + Port(2) + Ip(4) + Nonce(16) + CandidateTag(32)
 
+    internal static void IgnoreUdpConnReset(UdpClient udp)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try { udp.Client.IOControl((IOControlCode)SioUdpConnReset, [0, 0, 0, 0], null); }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    internal static bool IsTransientUdpError(SocketError error) => error is
+        SocketError.ConnectionReset or SocketError.MessageSize or
+        SocketError.NetworkReset or SocketError.HostUnreachable or SocketError.NetworkUnreachable;
+
     internal static IDisposable? StartResponder(int tcpPort, Func<string> displayName,
         byte[] ownPin, Func<bool> isPairing, Func<byte[][]> trustedPeers, Func<bool> isEnabled)
     {
+        UdpClient? udp = null;
         try
         {
-            var udp = new UdpClient(AddressFamily.InterNetwork);
+            udp = new UdpClient(AddressFamily.InterNetwork);
+            IgnoreUdpConnReset(udp);
             udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, DiscoveryPort));
             var cts = new CancellationTokenSource();
@@ -40,6 +55,7 @@ internal static class LanDiscovery
         }
         catch (SocketException)
         {
+            udp?.Dispose();
             return null;
         }
     }
@@ -51,6 +67,8 @@ internal static class LanDiscovery
         {
             UdpReceiveResult received;
             try { received = await udp.ReceiveAsync(token).ConfigureAwait(false); }
+            catch (SocketException error) when (!token.IsCancellationRequested && IsTransientUdpError(error.SocketErrorCode))
+            { continue; }
             catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
             { break; }
 
@@ -59,7 +77,9 @@ internal static class LanDiscovery
                 continue;
 
             // Dynamically reply with the physical local IPv4 matching the sender's subnet (avoids virtual APIPA adapters!).
-            var replyAddress = FindLocalAddressForRemote(received.RemoteEndPoint.Address);
+            IPAddress? replyAddress;
+            try { replyAddress = FindLocalAddressForRemote(received.RemoteEndPoint.Address); }
+            catch (NetworkInformationException) { continue; } // An interface disappeared during enumeration.
             if (replyAddress is null) continue;
 
             var kind = received.Buffer[4];
@@ -82,7 +102,10 @@ internal static class LanDiscovery
             {
                 var nonce = received.Buffer.AsSpan(5, 16);
                 var tag = received.Buffer.AsSpan(21, 32);
-                var peers = trustedPeers();
+                byte[][] peers;
+                try { peers = trustedPeers(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+                { continue; } // A temporarily unavailable trust store must never authorize a reply.
                 var matched = false;
                 foreach (var pin in peers)
                 {
@@ -219,6 +242,8 @@ internal static class LanDiscovery
                             }
                         }
                     }
+                    catch (SocketException error) when (!timeout.IsCancellationRequested && IsTransientUdpError(error.SocketErrorCode))
+                    { continue; }
                     catch (Exception error) when (error is OperationCanceledException or SocketException or ObjectDisposedException)
                     { break; }
                 }
@@ -286,6 +311,8 @@ internal static class LanDiscovery
                             break;
                         }
                     }
+                    catch (SocketException error) when (!timeout.IsCancellationRequested && IsTransientUdpError(error.SocketErrorCode))
+                    { continue; }
                     catch (Exception error) when (error is OperationCanceledException or SocketException or ObjectDisposedException)
                     { break; }
                 }
@@ -315,15 +342,23 @@ internal static class LanDiscovery
             try
             {
                 var udp = new UdpClient(new IPEndPoint(binding.Address, 0)) { EnableBroadcast = true };
+                IgnoreUdpConnReset(udp);
                 list.Add((udp, binding.Broadcast));
             }
             catch (SocketException) { }
         }
         if (!directOnly && list.Count == 0)
         {
-            var fallback = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
-            fallback.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
-            list.Add((fallback, null));
+            UdpClient? fallback = null;
+            try
+            {
+                fallback = new UdpClient(AddressFamily.InterNetwork);
+                fallback.EnableBroadcast = true;
+                IgnoreUdpConnReset(fallback);
+                fallback.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+                list.Add((fallback, null));
+            }
+            catch (SocketException) { fallback?.Dispose(); }
         }
         return list;
     }

@@ -112,6 +112,8 @@ internal sealed class PairingDialog : Form
     private readonly DeskButton joinSubmitBtn;
 
     private CancellationTokenSource? activeCts;
+    private Task? activePairTask;
+    private int pairGeneration;
     private long offerExpiresTick;
 
     internal PairingDialog(CoreClient live, IPAddress? preferredAddress, int port, bool lanDiscoveryEnabled)
@@ -278,7 +280,7 @@ internal sealed class PairingDialog : Form
 
     private void SwitchMode(int idx)
     {
-        CancelActive();
+        pairGeneration++;
         offerPanel.Visible = idx == 0;
         joinPanel.Visible = idx == 1;
         if (idx == 0)
@@ -287,45 +289,60 @@ internal sealed class PairingDialog : Form
         }
         else
         {
+            _ = CancelActiveAsync();
             if (lanDiscoveryEnabled) _ = ScanPeersAsync();
             else ShowDiscoveryMessage("已在设置中关闭自动发现，请直接输入对方 IPv4。");
         }
     }
 
-    private void CancelActive()
+    private async Task CancelActiveAsync()
     {
         var old = Interlocked.Exchange(ref activeCts, null);
         try { old?.Cancel(); } catch { }
+        var pending = activePairTask;
+        if (pending is not null)
+        {
+            try { await pending; }
+            catch { }
+            if (ReferenceEquals(activePairTask, pending)) activePairTask = null;
+        }
         old?.Dispose();
     }
 
     private async void StartOfferAsync()
     {
-        CancelActive();
-        var cts = new CancellationTokenSource();
-        activeCts = cts;
+        var gen = ++pairGeneration;
+        offerExpiresTick = 0;
+        countdownBar.Set(1000, true);
         codeLabel.Text = "----  ----";
         offerStatusLabel.ForeColor = DeskStyle.Muted;
         offerStatusLabel.Text = "正在生成一次性 8 位安全配对码…";
+        await CancelActiveAsync();
+        if (IsDisposed || gen != pairGeneration) return;
+
+        var cts = new CancellationTokenSource();
+        activeCts = cts;
+        var task = live.StartPairingOfferAsync(st =>
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || gen != pairGeneration) return;
+                    if (st.Code is { Length: 8 } c) codeLabel.Text = $"{c[..4]}  {c[4..]}";
+                    if (st.PairingExpiresTick is { } exp) offerExpiresTick = exp;
+                    offerStatusLabel.ForeColor = st.Phase == ConnectionPhase.Failed ? DeskStyle.Danger : DeskStyle.Muted;
+                    offerStatusLabel.Text = st.Text;
+                });
+            }
+            catch (InvalidOperationException) { }
+        }, cts.Token);
+        activePairTask = task;
         try
         {
-            var (_, name) = await live.StartPairingOfferAsync(st =>
-            {
-                if (IsDisposed || !IsHandleCreated) return;
-                try
-                {
-                    BeginInvoke(() =>
-                    {
-                        if (IsDisposed) return;
-                        if (st.Code is { Length: 8 } c) codeLabel.Text = $"{c[..4]}  {c[4..]}";
-                        if (st.PairingExpiresTick is { } exp) offerExpiresTick = exp;
-                        offerStatusLabel.ForeColor = st.Phase == ConnectionPhase.Failed ? DeskStyle.Danger : DeskStyle.Muted;
-                        offerStatusLabel.Text = st.Text;
-                    });
-                }
-                catch (InvalidOperationException) { }
-            }, cts.Token);
-            if (!IsDisposed)
+            var (_, name) = await task;
+            if (!IsDisposed && gen == pairGeneration)
             {
                 DialogResult = DialogResult.OK;
                 Close();
@@ -334,11 +351,16 @@ internal sealed class PairingDialog : Form
         catch (OperationCanceledException) { }
         catch (Exception error)
         {
-            if (!IsDisposed)
+            if (!IsDisposed && gen == pairGeneration)
             {
                 offerStatusLabel.ForeColor = DeskStyle.Danger;
                 offerStatusLabel.Text = error.Message;
             }
+        }
+        finally
+        {
+            if (ReferenceEquals(activePairTask, task)) activePairTask = null;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref activeCts, null, cts), cts)) cts.Dispose();
         }
     }
 
@@ -410,26 +432,35 @@ internal sealed class PairingDialog : Form
         }
         codeBox.Invalid = false;
         joinSubmitBtn.Enabled = false;
-        CancelActive();
+        var gen = ++pairGeneration;
+        await CancelActiveAsync();
+        if (IsDisposed || gen != pairGeneration)
+        {
+            if (!IsDisposed) joinSubmitBtn.Enabled = true;
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         activeCts = cts;
+        var task = live.JoinPairingAsync(ip, port, digits, st =>
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || gen != pairGeneration) return;
+                    joinStatusLabel.ForeColor = st.Phase == ConnectionPhase.Failed ? DeskStyle.Danger : DeskStyle.Blue;
+                    joinStatusLabel.Text = st.Text;
+                });
+            }
+            catch (InvalidOperationException) { }
+        }, cts.Token);
+        activePairTask = task;
         try
         {
-            await live.JoinPairingAsync(ip, port, digits, st =>
-            {
-                if (IsDisposed || !IsHandleCreated) return;
-                try
-                {
-                    BeginInvoke(() =>
-                    {
-                        if (IsDisposed) return;
-                        joinStatusLabel.ForeColor = st.Phase == ConnectionPhase.Failed ? DeskStyle.Danger : DeskStyle.Blue;
-                        joinStatusLabel.Text = st.Text;
-                    });
-                }
-                catch (InvalidOperationException) { }
-            }, cts.Token);
-            if (!IsDisposed)
+            await task;
+            if (!IsDisposed && gen == pairGeneration)
             {
                 DialogResult = DialogResult.OK;
                 Close();
@@ -438,12 +469,18 @@ internal sealed class PairingDialog : Form
         catch (OperationCanceledException) { }
         catch (Exception error)
         {
-            if (!IsDisposed)
+            if (!IsDisposed && gen == pairGeneration)
             {
                 joinStatusLabel.ForeColor = DeskStyle.Danger;
                 joinStatusLabel.Text = error.Message;
                 joinSubmitBtn.Enabled = true;
             }
+        }
+        finally
+        {
+            if (ReferenceEquals(activePairTask, task)) activePairTask = null;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref activeCts, null, cts), cts)) cts.Dispose();
+            if (!IsDisposed && gen != pairGeneration) joinSubmitBtn.Enabled = true;
         }
     }
 
@@ -456,7 +493,16 @@ internal sealed class PairingDialog : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        CancelActive();
+        pairGeneration++;
+        var old = Interlocked.Exchange(ref activeCts, null);
+        try { old?.Cancel(); } catch { }
+        if (old is not null)
+        {
+            if (activePairTask is { IsCompleted: false } pending)
+                _ = pending.ContinueWith(_ => old.Dispose(), TaskScheduler.Default);
+            else
+                old.Dispose();
+        }
         tickTimer.Stop();
         tickTimer.Dispose();
         base.OnFormClosed(e);

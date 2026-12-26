@@ -79,12 +79,26 @@ internal static class BoundedListener
             {
                 while (!stop.IsCancellationRequested)
                 {
-                    var client = await listener.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false);
+                    TcpClient client;
+                    try { client = await listener.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false); }
+                    catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionAborted or SocketError.ConnectionReset)
+                    {
+                        // Windows may discard a pending client before Accept returns.
+                        continue;
+                    }
                     var ownershipTransferred = false;
                     try
                     {
                         client.NoDelay = true;
                         ownershipTransferred = await handle(client, stop.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception error)
+                    {
+                        Console.Error.WriteLine($"忽略异常入站连接。{error.GetBaseException().Message}");
                     }
                     finally { if (!ownershipTransferred) client.Dispose(); }
                 }

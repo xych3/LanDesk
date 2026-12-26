@@ -9,7 +9,7 @@ namespace LanDesk;
 // never queues progress behind a blocked window or waits for an acknowledgement.
 internal sealed class CoreClient
 {
-    private sealed record Request(CoreCommand Command, TaskCompletionSource<bool> Done);
+    internal sealed record Request(CoreCommand Command, TaskCompletionSource<bool> Done);
     private sealed record PairWait(Guid Id, Action<ConnectionState> Report,
         TaskCompletionSource<(string Pin, string Name)> Done);
 
@@ -196,10 +196,27 @@ internal sealed class CoreClient
             return Task.FromResult(false);
         }
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (requests?.Writer.TryWrite(new(command, completion)) == true) return completion.Task;
-        Notice = "本机通信尚未就绪或操作过于频繁，请稍后重试。";
-        Changed?.Invoke();
+        var queue = requests;
+        if (queue is not null)
+        {
+            var request = new Request(command, completion);
+            if (queue.Writer.TryWrite(request)) return completion.Task;
+            // Cancellation must also reach the core when the command queue is saturated.
+            if (command.Op == CoreOp.EndPair) return FinishPairAsync(queue.Writer, request);
+        }
+        if (command.Op != CoreOp.EndPair)
+        {
+            Notice = "本机通信尚未就绪或操作过于频繁，请稍后重试。";
+            Changed?.Invoke();
+        }
         return Task.FromResult(false);
+    }
+
+    private static async Task<bool> FinishPairAsync(ChannelWriter<Request> writer, Request end)
+    {
+        try { await writer.WriteAsync(end).ConfigureAwait(false); }
+        catch (ChannelClosedException) { return false; }
+        return await end.Done.Task.ConfigureAwait(false);
     }
 
     internal void UpdateDesktop(DesktopPreferences prefs)
@@ -254,13 +271,13 @@ internal sealed class CoreClient
         if (Interlocked.CompareExchange(ref pair, pending, null) is not null) throw new IOException("已有配对正在进行。");
         try
         {
-            if (!await SendAsync(cmd).WaitAsync(token)) throw new IOException("无法开始配对，请稍后重试。");
-            return await pending.Done.Task.WaitAsync(token);
+            if (!await SendAsync(cmd).WaitAsync(token).ConfigureAwait(false)) throw new IOException("无法开始配对，请稍后重试。");
+            return await pending.Done.Task.WaitAsync(token).ConfigureAwait(false);
         }
         finally
         {
-            _ = SendAsync(new(CoreOp.EndPair, Id: cmd.Id));
-            pair = null;
+            try { await SendAsync(new(CoreOp.EndPair, Id: cmd.Id)).ConfigureAwait(false); }
+            finally { Interlocked.CompareExchange(ref pair, null, pending); }
         }
     }
 }
